@@ -105,6 +105,7 @@ pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
                 last_poll: Instant::now(),
                 typing: None,
                 focus: false,
+                inline: None,
                 history: false,
             }))
         }),
@@ -134,6 +135,7 @@ struct Editor {
     last_poll: Instant,
     typing: Option<Instant>,
     focus: bool,
+    inline: Option<u64>,
     history: bool,
 }
 fn bounds(canvas: Rect, item: &Item, size: Vec2) -> Rect {
@@ -160,6 +162,7 @@ impl Editor {
         self.stop();
         self.n = n.min(self.deck.slides.len() - 1);
         self.sel = None;
+        self.inline = None;
         self.focus = false;
     }
     fn playback(&mut self, id: u64, frame: &mut eframe::Frame) -> Result<()> {
@@ -188,8 +191,10 @@ impl Editor {
             .start(id, &self.dir.join(path), w, h)
     }
     fn add(&mut self, c: Content, p: Placement) {
-        self.focus = matches!(c, Content::Latex(_));
+        self.focus = matches!(c, Content::Latex(_) | Content::Text(_));
+        let inline = matches!(c, Content::Text(_));
         self.sel = Some(self.deck.add(self.n, c, p));
+        self.inline = self.sel.filter(|_| inline);
     }
     fn media(&mut self, file: PathBuf, p: Placement) {
         match import(&self.dir, &file) {
@@ -258,8 +263,11 @@ impl Editor {
         let mut live = HashSet::new();
         for slide in std::iter::once(&self.deck.slides[self.n]).chain(self.deck.slides.iter()) {
             for i in slide {
-                let c = &i.content;
-                live.insert(c);
+                if i.empty_text() {
+                    continue;
+                }
+                let c = &i.render_content();
+                live.insert(c.clone());
                 if !self.cache.contains_key(c) && self.typing.is_none() {
                     self.cache.insert(c.clone(), None);
                     let _ = self.jobs.send(c.clone());
@@ -289,21 +297,25 @@ impl Editor {
                         FontId::proportional(24.),
                         PAPER,
                     );
-                    ui.label(RichText::new("TeXStage").strong().size(21.));
-                    ui.add_space(15.);
-                    ui.label(label(" / "));
-                    ui.label(
-                        RichText::new(
-                            self.dir
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .chars()
-                                .take(22)
-                                .collect::<String>(),
-                        )
-                        .size(15.),
-                    );
+                    if ui.available_width() > 875. {
+                        ui.label(RichText::new("TeXStage").strong().size(21.));
+                    }
+                    if ui.available_width() > 950. {
+                        ui.add_space(15.);
+                        ui.label(label(" / "));
+                        ui.label(
+                            RichText::new(
+                                self.dir
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .chars()
+                                    .take(22)
+                                    .collect::<String>(),
+                            )
+                            .size(15.),
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if button(ui, "▶   Present", true) {
                             self.present = true;
@@ -331,7 +343,21 @@ impl Editor {
                         {
                             self.media(path, Placement::default())
                         }
-                        if button(ui, "+  LaTeX", false) {
+                        for (name, style) in
+                            [("Bullets", BoxStyle::Bullets), ("Text", BoxStyle::Body)]
+                        {
+                            if button(ui, name, false) {
+                                self.add(
+                                    Content::Text(TextBox::new(style, String::new())),
+                                    Placement {
+                                        x: Some(480.),
+                                        y: Some(454.),
+                                        width: Some(960.),
+                                    },
+                                )
+                            }
+                        }
+                        if button(ui, "LaTeX", false) {
                             self.add(
                                 Content::Latex(r"$\displaystyle E=mc^2$".into()),
                                 Placement {
@@ -340,13 +366,67 @@ impl Editor {
                                 },
                             )
                         }
-                        if button(ui, "+  Slide", false) {
-                            self.deck.slides.insert(self.n + 1, vec![]);
-                            self.go(self.n + 1)
-                        }
+                        let add = Button::new(RichText::new("+ Slide      ").size(15.))
+                            .corner_radius(7)
+                            .fill(BG)
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(0., 34.));
+                        let (menu, _) =
+                            eg::containers::menu::MenuButton::from_button(add).ui(ui, |ui| {
+                                self.layout_menu(ui);
+                            });
+                        let at = menu.rect.right_center() - vec2(16., 0.);
+                        ui.painter().add(Shape::convex_polygon(
+                            vec![at + vec2(-4., -2.), at + vec2(4., -2.), at + vec2(0., 3.)],
+                            INK,
+                            Stroke::NONE,
+                        ));
                     });
                 });
             });
+    }
+    fn layout_menu(&mut self, ui: &mut Ui) {
+        ui.set_min_width(228.);
+        for layout in crate::text::Template::ALL {
+            let (r, resp) = ui.allocate_exact_size(vec2(228., 36.), Sense::click());
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(r, 5, BG);
+            }
+            let mini = Rect::from_center_size(r.left_center() + vec2(35., 0.), vec2(52., 29.25));
+            p.rect_filled(mini, 2, PAPER);
+            p.rect_stroke(mini, 2, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+            let mut sample = Deck::blank();
+            layout.insert(&mut sample, 0);
+            for field in &sample.slides[0] {
+                let at = mini.min + vec2(field.x, field.y) * (52. / 1920.);
+                let title = matches!(&field.content,Content::Text(t) if t.style==BoxStyle::Title);
+                let w = field.width * 0.026;
+                let count = if title || field.y > 500. { 1 } else { 3 };
+                for row in 0..count {
+                    p.rect_filled(
+                        Rect::from_min_size(
+                            at + vec2(0., row as f32 * 3.),
+                            vec2(w, if title { 2. } else { 1.4 }),
+                        ),
+                        0,
+                        if title { INK } else { MUTED },
+                    );
+                }
+            }
+            p.text(
+                r.left_center() + vec2(75., 0.),
+                Align2::LEFT_CENTER,
+                layout.label(),
+                FontId::proportional(15.),
+                INK,
+            );
+            if resp.clicked() {
+                layout.insert(&mut self.deck, self.n + 1);
+                self.go(self.n + 1);
+                ui.close();
+            }
+        }
     }
     fn rail(&mut self, ctx: &eg::Context) {
         SidePanel::left("slides")
@@ -410,7 +490,7 @@ impl Editor {
                         ui.painter().rect_filled(r, 4, PAPER);
                         let p = ui.painter_at(r);
                         for i in &self.deck.slides[n] {
-                            if let Some(t) = self.tex(&i.content) {
+                            if let Some(t) = self.tex(&i.render_content()) {
                                 paint(&p, bounds(r, i, t.size_vec2()), t.id())
                             }
                         }
@@ -446,6 +526,7 @@ impl Editor {
                     return;
                 };
                 let title = match item.content {
+                    Content::Text(_) => "Text",
                     Content::Latex(_) => "LaTeX",
                     Content::Video(_) => "Video",
                     Content::Wasm(_) => "Interactive plot",
@@ -456,12 +537,65 @@ impl Editor {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("×").clicked() {
                             self.sel = None;
+                            self.inline = None;
                         }
                     });
                 });
                 ui.add_space(10.);
                 let mut play = false;
+                let key = item.render_content();
                 match &mut item.content {
+                    Content::Text(t) => {
+                        let prev = t.style;
+                        ui.label(label("Style"));
+                        ComboBox::from_id_salt("box-style")
+                            .selected_text(t.style.label())
+                            .width(206.)
+                            .show_ui(ui, |ui| {
+                                for choice in [
+                                    BoxStyle::Title,
+                                    BoxStyle::Body,
+                                    BoxStyle::Bullets,
+                                    BoxStyle::Block,
+                                    BoxStyle::Example,
+                                    BoxStyle::Alert,
+                                ] {
+                                    ui.selectable_value(&mut t.style, choice, choice.label());
+                                }
+                            });
+                        if prev != t.style && t.size == prev.size() {
+                            t.size = t.style.size()
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Size");
+                            ui.add(DragValue::new(&mut t.size).range(16..=144).suffix(" px"));
+                        });
+                        if t.style.block() {
+                            ui.label(label("Heading"));
+                            if ui
+                                .add(
+                                    TextEdit::singleline(&mut t.heading)
+                                        .hint_text(t.style.label())
+                                        .desired_width(204.),
+                                )
+                                .changed()
+                            {
+                                self.typing = Some(Instant::now())
+                            }
+                        }
+                        if button(ui, "Edit on slide", false) {
+                            self.inline = Some(id);
+                            self.focus = true
+                        }
+                        ui.label(label(if t.style == BoxStyle::Bullets {
+                            "One bullet per line. Use $…$ for math."
+                        } else {
+                            "Double-click to edit. Use $…$ for math."
+                        }));
+                        if let Some(Some(Err(e))) = self.cache.get(&key) {
+                            ui.colored_label(Color32::DARK_RED, e);
+                        }
+                    }
                     Content::Latex(s) => {
                         ui.label(label("SOURCE"));
                         let text = ui.add(
@@ -475,7 +609,7 @@ impl Editor {
                             text.request_focus();
                             self.focus = false
                         }
-                        if let Some(Some(Err(e))) = self.cache.get(&item.content) {
+                        if let Some(Some(Err(e))) = self.cache.get(&item.render_content()) {
                             ui.colored_label(Color32::DARK_RED, e);
                         }
                         if text.changed() {
@@ -494,7 +628,7 @@ impl Editor {
                 ui.add_space(12.);
                 ui.separator();
                 ui.add_space(8.);
-                ui.label(label("PLACEMENT"));
+                ui.label(label("Placement"));
                 Grid::new("position")
                     .spacing(vec2(18., 12.))
                     .show(ui, |ui| {
@@ -534,7 +668,19 @@ impl Editor {
                 );
             }
             let bg = ui.interact(r, Id::new("paper"), Sense::click());
-            if bg.clicked() {
+            if bg.double_clicked()
+                && let Some(point) = bg.interact_pointer_pos()
+            {
+                let pos = (point - r.min) / z;
+                self.add(
+                    Content::Text(TextBox::new(BoxStyle::Body, String::new())),
+                    Placement {
+                        x: Some(pos.x.min(1640.)),
+                        y: Some(pos.y.min(980.)),
+                        width: Some((1820. - pos.x).clamp(180., 900.)),
+                    },
+                );
+            } else if bg.clicked() {
                 self.sel = None
             }
             if self.deck.slides[self.n].is_empty() {
@@ -549,7 +695,7 @@ impl Editor {
                 ui.painter().text(
                     r.center() + vec2(0., 17.),
                     Align2::CENTER_CENTER,
-                    "Use + LaTeX for text, equations and diagrams",
+                    "Double-click to add text, or choose LaTeX for equations",
                     FontId::proportional(15.),
                     MUTED,
                 );
@@ -579,9 +725,9 @@ impl Editor {
                 .slides
                 .iter()
                 .flatten()
-                .find(|i| self.tex(&i.content).is_none());
+                .find(|i| !i.empty_text() && self.tex(&i.render_content()).is_none());
             if let Some(item) = pending {
-                let msg = match self.cache.get(&item.content) {
+                let msg = match self.cache.get(&item.render_content()) {
                     Some(Some(Err(e))) => format!("Item {} · {}   (Esc to edit)", item.id, e),
                     _ => "Preparing slides…".into(),
                 };
@@ -598,17 +744,105 @@ impl Editor {
         let mut play = vec![];
         for item in &mut self.deck.slides[self.n] {
             let id = item.id;
-            let preview = self.cache.get(&item.content).and_then(|t| t.as_ref());
+            let empty = item.empty_text();
+            if self.present && empty {
+                continue;
+            }
+            let preview = self
+                .cache
+                .get(&item.render_content())
+                .and_then(|t| t.as_ref());
             let tex = preview.and_then(|a| a.as_ref().ok());
-            if matches!(item.content, Content::Latex(_))
+            if matches!(item.content, Content::Latex(_) | Content::Text(_))
                 && let Some(t) = tex
             {
                 self.last_good.insert(id, t.clone());
             }
             let tex = tex.or_else(|| self.last_good.get(&id));
             let size = tex.map_or(vec2(5., 1.), |t| t.size_vec2());
-            let rect = bounds(r, item, size);
-            if let Some(t) = tex {
+            let mut rect = bounds(r, item, size);
+            if let Content::Text(t) = &mut item.content {
+                if !self.present && self.inline == Some(id) && self.sel == Some(id) {
+                    let font = (t.size as f32 * z).max(12.);
+                    let mut edit_rect = rect;
+                    edit_rect.set_height(rect.height().max(font * 1.75));
+                    let bullets = t.style == BoxStyle::Bullets;
+                    let mut margin = Margin::same(4);
+                    if bullets {
+                        margin.left = font as i8 + 4;
+                    }
+                    let mut edit_ui =
+                        ui.new_child(UiBuilder::new().max_rect(edit_rect).id_salt(("box", id)));
+                    let output = TextEdit::multiline(&mut t.body)
+                        .id_salt(("inline", id))
+                        .font(FontId::proportional(font))
+                        .desired_width((rect.width() - margin.sum().x).max(32.))
+                        .desired_rows(1)
+                        .hint_text(if t.style == BoxStyle::Bullets {
+                            "One bullet per line"
+                        } else {
+                            "Type here"
+                        })
+                        .margin(margin)
+                        .show(&mut edit_ui);
+                    if bullets {
+                        let mut start = true;
+                        for row in &output.galley.rows {
+                            if start {
+                                let point = output.galley_pos + row.rect().left_center().to_vec2()
+                                    - vec2(font * 0.55, 0.);
+                                let d = font * 0.2;
+                                ui.painter().add(Shape::convex_polygon(
+                                    vec![
+                                        point + vec2(-d, -d),
+                                        point + vec2(-d, d),
+                                        point + vec2(d, 0.),
+                                    ],
+                                    Color32::from_rgb(37, 70, 145),
+                                    Stroke::NONE,
+                                ));
+                            }
+                            start = row.ends_with_newline;
+                        }
+                    }
+                    let resp = output.response;
+                    if self.focus {
+                        resp.request_focus();
+                        self.focus = false;
+                    } else if resp.lost_focus() || !resp.has_focus() {
+                        self.inline = None;
+                    }
+                    if resp.changed() {
+                        self.typing = Some(Instant::now());
+                    }
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        2,
+                        Stroke::new(1.0_f32, TEAL),
+                        StrokeKind::Outside,
+                    );
+                    continue;
+                }
+                if !self.present && empty {
+                    rect.set_height(t.size as f32 * z * 1.4);
+                    p.text(
+                        rect.left_center(),
+                        Align2::LEFT_CENTER,
+                        match t.style {
+                            BoxStyle::Title => "Double-click to add a title",
+                            BoxStyle::Bullets => "Double-click to add bullets",
+                            BoxStyle::Body if t.heading.is_empty() => "Double-click to add text",
+                            _ if !t.heading.is_empty() => t.heading.as_str(),
+                            _ => t.style.label(),
+                        },
+                        FontId::proportional(t.size as f32 * z),
+                        MUTED,
+                    );
+                }
+            }
+            if empty {
+                p.rect_stroke(rect, 2, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+            } else if let Some(t) = tex {
                 let mut tid = t.id();
                 if let Some(slot) = self.slots.iter_mut().find(|s| s.item == Some(id)) {
                     match slot.draw() {
@@ -698,6 +932,9 @@ impl Editor {
                 if matches!(item.content, Content::Video(_)) {
                     play.push(id)
                 } else {
+                    if matches!(item.content, Content::Text(_)) {
+                        self.inline = Some(id);
+                    }
                     self.focus = true
                 }
             }
@@ -713,13 +950,35 @@ impl Editor {
                     Stroke::new(1.5_f32, TEAL),
                     StrokeKind::Outside,
                 );
-                let h = Rect::from_center_size(rect.max + vec2(4., 4.), Vec2::splat(11.));
+                let is_text = matches!(item.content, Content::Text(_));
+                let grip = if is_text {
+                    rect.right_center() + vec2(4., 0.)
+                } else {
+                    rect.max + vec2(4., 4.)
+                };
+                let h = Rect::from_center_size(
+                    grip,
+                    if is_text {
+                        vec2(8., 18.)
+                    } else {
+                        Vec2::splat(11.)
+                    },
+                );
                 ui.painter().rect_filled(h, 3, TEAL);
                 let drag = ui
                     .interact(h.expand(4.), Id::new(("resize", id)), Sense::drag())
-                    .on_hover_cursor(CursorIcon::ResizeNwSe);
+                    .on_hover_cursor(if is_text {
+                        CursorIcon::ResizeHorizontal
+                    } else {
+                        CursorIcon::ResizeNwSe
+                    });
                 if drag.dragged() {
-                    item.width = (item.width + drag.drag_delta().x / z).clamp(10., 7680.)
+                    let text = matches!(item.content, Content::Text(_));
+                    if text {
+                        self.typing = Some(Instant::now());
+                    }
+                    item.width = (item.width + drag.drag_delta().x / z)
+                        .clamp(if text { 110. } else { 10. }, 7680.)
                 }
             } else if response.hovered() {
                 p.rect_stroke(
@@ -761,17 +1020,44 @@ impl eframe::App for Editor {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false))
             }
             self.sel = None;
+            self.inline = None;
         }
         if !ctx.wants_keyboard_input() {
-            if ctx.input(|i| i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown))
-                && self.n + 1 < self.deck.slides.len()
+            if !self.present
+                && self.sel.is_some()
+                && ctx.input(|i| {
+                    i.key_pressed(Key::ArrowLeft)
+                        || i.key_pressed(Key::ArrowRight)
+                        || i.key_pressed(Key::ArrowUp)
+                        || i.key_pressed(Key::ArrowDown)
+                })
             {
-                self.go(self.n + 1)
-            }
-            if ctx.input(|i| i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp))
-                && self.n > 0
-            {
-                self.go(self.n - 1)
+                let delta = ctx.input(|i| {
+                    vec2(
+                        (i.key_pressed(Key::ArrowRight) as i8 - i.key_pressed(Key::ArrowLeft) as i8)
+                            as f32,
+                        (i.key_pressed(Key::ArrowDown) as i8 - i.key_pressed(Key::ArrowUp) as i8)
+                            as f32,
+                    ) * if i.modifiers.shift { 10. } else { 1. }
+                });
+                if let Some(item) = self.deck.slides[self.n]
+                    .iter_mut()
+                    .find(|i| Some(i.id) == self.sel)
+                {
+                    item.x += delta.x;
+                    item.y += delta.y;
+                }
+            } else {
+                if ctx.input(|i| i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown))
+                    && self.n + 1 < self.deck.slides.len()
+                {
+                    self.go(self.n + 1)
+                }
+                if ctx.input(|i| i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp))
+                    && self.n > 0
+                {
+                    self.go(self.n - 1)
+                }
             }
             if self.present {
                 if ctx.input(|i| i.key_pressed(Key::Space)) {

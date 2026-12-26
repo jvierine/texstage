@@ -4,47 +4,62 @@
     [
       {
         "id": 1,
-        "x": 130.0,
-        "y": 105.0,
-        "width": 370.0,
+        "x": 100,
+        "y": 53,
+        "width": 1720,
         "content": {
-          "latex": "\\color[HTML]{127F76}\\sffamily\\bfseries S I G N A L S \\quad / \\quad 0 1"
+          "text": {
+            "style": "title",
+            "body": "The Fourier transform",
+            "size": 76,
+            "heading": ""
+          }
         }
       },
       {
         "id": 2,
-        "x": 130.0,
-        "y": 221.0,
-        "width": 1160.0,
+        "x": 100,
+        "y": 235,
+        "width": 1700,
         "content": {
-          "latex": "The Fourier transform"
+          "text": {
+            "style": "body",
+            "body": "Which frequencies are present in a signal $f(t)$?",
+            "size": 56,
+            "heading": ""
+          }
         }
       },
       {
         "id": 3,
-        "x": 130.0,
-        "y": 401.0,
-        "width": 1300.0,
-        "content": {
-          "latex": "\\color[HTML]{637189}\\sffamily A different view of the same signal."
-        }
-      },
-      {
-        "id": 4,
-        "x": 135.0,
-        "y": 595.0,
-        "width": 830.0,
+        "x": 120,
+        "y": 431,
+        "width": 850,
         "content": {
           "latex": "$\\displaystyle \\hat f(\\xi)=\\int_{-\\infty}^{\\infty} f(t)\\,e^{-2\\pi i \\xi t}\\,dt$"
         }
       },
       {
-        "id": 5,
-        "x": 1050.0,
-        "y": 546.0,
-        "width": 750.0,
+        "id": 4,
+        "x": 1080,
+        "y": 316,
+        "width": 710,
         "content": {
           "latex": "\\begin{tikzpicture}\n\\definecolor{sea}{HTML}{108A80}\n\\draw[gray!35] (-4,0)--(4,0);\n\\foreach \\k in {0,...,8}{\n\\draw[sea,opacity=0.15+0.09*\\k, line width=0.8pt] plot[domain=-4:4,samples=220] (\\x,{1.75*exp(-0.24*\\x*\\x)*sin(230*\\x+12*\\k)});\n}\n\\end{tikzpicture}"
+        }
+      },
+      {
+        "id": 5,
+        "x": 100,
+        "y": 795,
+        "width": 1720,
+        "content": {
+          "text": {
+            "style": "block",
+            "body": "The magnitude $|\\hat f(\\xi)|$ measures the strength of the component at frequency $\\xi$.",
+            "size": 46,
+            "heading": "Interpretation"
+          }
         }
       }
     ]

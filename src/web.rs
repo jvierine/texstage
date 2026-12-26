@@ -61,13 +61,16 @@ pub fn export(dir: &Path, d: &Deck, out: &Path, separate: bool) -> Result<()> {
     for slide in &d.slides {
         writeln!(html, "<section hidden>")?;
         for i in slide {
+            if i.empty_text() {
+                continue;
+            }
             let style = format!(
                 "left:{}%;top:{}%;width:{}%",
                 i.x / 19.2,
                 i.y / 10.8,
                 i.width / 19.2
             );
-            let poster = png(dir, &i.content)?;
+            let poster = png(dir, &i.render_content())?;
             match &i.content {
                 Content::Video(path) => {
                     let mp4 = movie(dir, path)?;

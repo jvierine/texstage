@@ -18,8 +18,10 @@ Open a new folder with `texstage AnotherTalk` to start blank. Decks are director
 
 ## Edit and present
 
-- Click **+ LaTeX** for prose or math. Use a minipage for wrapping paragraphs. Select an object to edit its source or numeric placement. Double-click LaTeX to focus the source.
-- Drag media from a file manager or choose **Media**. Drag objects to move them. Drag the lower right handle to resize proportionally. Double-click video to play or pause.
+- Choose **+ Slide** to insert a title slide, section, text, bullets, two columns, comparison, theorem and proof, figure and caption, or blank frame. Double-click a placeholder to fill it. Empty placeholders stay out of the presentation.
+- Click **Text** or **Bullets**, then type on the slide. Press Enter for a new bullet. Inline math uses dollar signs. Click away to see the typeset result, then select the box and drag its right handle to wrap text at a different width. Change the size or switch between body, frame title, bullets, block, example and alert in the inspector.
+- Double-click empty space to add text. Arrow keys nudge a selected object by one pixel, or ten with Shift. Use **LaTeX** for raw TeX and TikZ.
+- Drag media from a file manager or choose **Media**. Drag objects to move them. For media and raw LaTeX, drag the lower right handle to resize proportionally. Double-click video to play or pause.
 - Right-click a slide thumbnail to duplicate, move or remove it. Delete removes a selected item. Ctrl+Z and Ctrl+Shift+Z undo and redo outside text fields.
 - Changes save automatically. The editor reloads external edits when clean. If writes conflict, save a copy or reload from disk.
 - **Present** starts at the current slide. Use arrow keys or Page Up and Page Down to navigate, Space for video pause and Esc to return. Videos start on slide entry. Playback depends on local codecs and hardware.
@@ -35,11 +37,13 @@ texstage Talk show
 texstage Talk move 2 --y 420
 texstage Talk render preview.png
 texstage Talk add-slide
-texstage Talk --slide 2 latex 'Discussion'
+texstage Talk --slide 2 text 'Discussion' --style title
+texstage Talk --slide 2 text $'First result\nSecond result' --style bullets --x 100 --y 240 --width 1500
+texstage Talk add-slide --layout columns
 texstage Talk present
 ~~~
 
-Slide numbers start at 1. Coordinates are top-left pixels on a 1920 × 1080 canvas. Insertion prints the object ID. Use `edit ID SOURCE` to replace LaTeX and `delete ID` to remove an object. PNG previews use the first video frame. The GUI renders transparent high-resolution textures from PDF. All slides are prepared in memory, so very large decks may use considerable GPU memory.
+Slide numbers start at 1. Coordinates are top-left pixels on a 1920 × 1080 canvas. Insertion prints the object ID. Use `edit ID SOURCE` to replace text or LaTeX and `delete ID` to remove an object. PNG previews use the first video frame. The GUI renders transparent high-resolution textures from PDF. All slides are prepared in memory, so very large decks may use considerable GPU memory.
 
 Early prototype. Run `cargo test` for deck storage and editing tests.
 

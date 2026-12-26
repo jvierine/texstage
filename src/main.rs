@@ -1,3 +1,5 @@
+mod text;
+use text::{Style as BoxStyle, TextBox};
 mod editor;
 mod plot;
 mod video;
@@ -31,7 +33,21 @@ enum Action {
     New,
     Demo,
     Show,
-    AddSlide,
+    AddSlide {
+        #[arg(long, value_enum, default_value = "blank")]
+        layout: text::Template,
+    },
+    Text {
+        source: String,
+        #[arg(long, value_enum, default_value = "body")]
+        style: BoxStyle,
+        #[arg(long)]
+        heading: Option<String>,
+        #[arg(long)]
+        size: Option<u16>,
+        #[command(flatten)]
+        position: Placement,
+    },
     Latex {
         source: String,
         #[command(flatten)]
@@ -89,6 +105,7 @@ struct Item {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Hash, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Content {
+    Text(TextBox),
     Latex(String),
     Image(String),
     Video(String),
@@ -111,11 +128,12 @@ impl Deck {
     fn add(&mut self, n: usize, content: Content, p: Placement) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        let title = matches!(&content,Content::Text(t) if t.style==BoxStyle::Title);
         let mut item = Item {
             id,
-            x: 160.,
-            y: 160.,
-            width: 700.,
+            x: if title { 100. } else { 160. },
+            y: if title { 52. } else { 160. },
+            width: if title { 1720. } else { 700. },
             content,
         };
         item.place(p);
@@ -242,7 +260,7 @@ fn typeset(source: &str) -> Result<RgbaImage> {
     };
     let doc = format!(
         r"\documentclass[border=1pt]{{standalone}}
-\usepackage{{amsmath,amssymb,xcolor}}
+\usepackage{{amsmath,amssymb,xcolor,fix-cm}}
 {extra}
 \begin{{document}}
 \color[HTML]{{192942}}{source}%
@@ -293,6 +311,7 @@ fn typeset(source: &str) -> Result<RgbaImage> {
 fn raster(dir: &Path, c: &Content) -> Result<RgbaImage> {
     match c {
         Content::Wasm(s) => plot::Plot::load(&dir.join(s))?.poster(),
+        Content::Text(_) => unreachable!("resolve text width with render_content"),
         Content::Latex(s) => typeset(s),
         Content::Image(s) => Ok(image::open(dir.join(s))?.into_rgba8()),
         Content::Video(s) => {
@@ -309,7 +328,10 @@ fn raster(dir: &Path, c: &Content) -> Result<RgbaImage> {
 fn render(dir: &Path, items: &[Item], out: &Path) -> Result<()> {
     let mut frame = RgbaImage::from_pixel(1920, 1080, image::Rgba([255; 4]));
     for item in items {
-        let im = raster(dir, &item.content)?;
+        if item.empty_text() {
+            continue;
+        }
+        let im = raster(dir, &item.render_content())?;
         let h = (item.width * im.height() as f32 / im.width() as f32).round() as u32;
         ensure!(h <= 16384, "Item {} too tall", item.id);
         let scaled = image::imageops::resize(
@@ -362,9 +384,23 @@ fn main() -> Result<()> {
             return Ok(());
         }
         Some(Action::Render { output }) => return render(&dir, &d.slides[n], &output),
-        Some(Action::AddSlide) => {
-            d.slides.push(vec![]);
+        Some(Action::AddSlide { layout }) => {
+            let idx = d.slides.len();
+            layout.insert(&mut d, idx);
             d.slides.len() as u64
+        }
+        Some(Action::Text {
+            source,
+            style,
+            heading,
+            size,
+            position,
+        }) => {
+            let mut t = TextBox::new(style, source);
+            t.heading = heading.unwrap_or_default();
+            t.size = size.unwrap_or(t.size);
+            ensure!((16..=144).contains(&t.size), "Text size must be 16–144");
+            d.add(n, Content::Text(t), position)
         }
         Some(Action::Latex { source, position }) => d.add(n, Content::Latex(source), position),
         Some(Action::Import { file, position }) => d.add(n, import(&dir, &file)?, position),
@@ -376,13 +412,11 @@ fn main() -> Result<()> {
                 .context("No such item on slide")?;
             match a {
                 Action::Move { position, .. } => items[idx].place(position),
-                Action::Edit { source, .. } => {
-                    ensure!(
-                        matches!(items[idx].content, Content::Latex(_)),
-                        "Expected LaTeX"
-                    );
-                    items[idx].content = Content::Latex(source)
-                }
+                Action::Edit { source, .. } => match &mut items[idx].content {
+                    Content::Text(t) => t.body = source,
+                    Content::Latex(s) => *s = source,
+                    _ => bail!("Expected text or LaTeX"),
+                },
                 _ => {
                     items.remove(idx);
                 }
