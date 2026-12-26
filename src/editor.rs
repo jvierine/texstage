@@ -1,0 +1,814 @@
+use super::*;
+use anyhow::Context;
+use eframe::egui::{self as eg, *};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+const INK: Color32 = Color32::from_rgb(26, 43, 67);
+const TEAL: Color32 = Color32::from_rgb(12, 124, 116);
+const MUTED: Color32 = Color32::from_rgb(99, 115, 138);
+const LINE: Color32 = Color32::from_rgb(222, 229, 235);
+const PAPER: Color32 = Color32::WHITE;
+const BG: Color32 = Color32::from_rgb(241, 245, 248);
+fn label(s: &str) -> RichText {
+    RichText::new(s).size(12.).color(MUTED)
+}
+fn button(ui: &mut Ui, s: &str, primary: bool) -> bool {
+    let color = if primary { PAPER } else { INK };
+    ui.add(
+        Button::new(RichText::new(s).color(color).size(15.))
+            .fill(if primary { TEAL } else { BG })
+            .stroke(Stroke::NONE)
+            .corner_radius(7)
+            .min_size(vec2(0., 34.)),
+    )
+    .clicked()
+}
+pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
+    let opts = eframe::NativeOptions {
+        renderer: eframe::Renderer::Glow,
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1320., 810.])
+            .with_min_inner_size([820., 510.])
+            .with_fullscreen(present),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "TeXStage",
+        opts,
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            ctx.set_visuals(Visuals::light());
+            ctx.style_mut(|s| {
+                s.visuals.override_text_color = Some(INK);
+                s.visuals.panel_fill = PAPER;
+                s.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, LINE);
+                s.visuals.selection.bg_fill = Color32::from_rgb(177, 228, 221);
+                s.visuals.selection.stroke = Stroke::new(1.0_f32, TEAL);
+                s.spacing.button_padding = vec2(13., 6.);
+                s.spacing.item_spacing = vec2(9., 9.);
+                s.text_styles
+                    .insert(TextStyle::Body, FontId::proportional(15.));
+            });
+            let (jobs, rx) = mpsc::channel::<Content>();
+            let (tx, results) = mpsc::channel();
+            let queue = std::sync::Arc::new(std::sync::Mutex::new(rx));
+            for _ in 0..3 {
+                let queue = queue.clone();
+                let ctx = ctx.clone();
+                let tx = tx.clone();
+                let root = dir.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let job = queue.lock().unwrap().recv();
+                        let Ok(c) = job else { break };
+                        let result = raster(&root, &c)
+                            .map(|im| {
+                                let size = [im.width() as usize, im.height() as usize];
+                                let image = ColorImage::from_rgba_unmultiplied(size, &im);
+                                ctx.load_texture(
+                                    "slide",
+                                    image,
+                                    TextureOptions::LINEAR
+                                        .with_mipmap_mode(Some(TextureFilter::Linear)),
+                                )
+                            })
+                            .map_err(|e| e.to_string());
+                        if tx.send((c, result)).is_err() {
+                            break;
+                        }
+                        ctx.request_repaint();
+                    }
+                });
+            }
+            Ok(Box::new(Editor {
+                dir,
+                saved: deck.clone(),
+                deck,
+                n,
+                present,
+                sel: None,
+                cache: HashMap::new(),
+                last_good: HashMap::new(),
+                conflict: false,
+                jobs,
+                results,
+                slots: vec![],
+                undo: vec![],
+                redo: vec![],
+                message: String::new(),
+                last_poll: Instant::now(),
+                typing: None,
+                focus: false,
+                history: false,
+            }))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+type Preview = std::result::Result<TextureHandle, String>;
+struct Editor {
+    dir: PathBuf,
+    deck: Deck,
+    saved: Deck,
+    n: usize,
+    present: bool,
+    sel: Option<u64>,
+    last_good: HashMap<u64, TextureHandle>,
+    conflict: bool,
+    cache: HashMap<Content, Option<Preview>>,
+    jobs: mpsc::Sender<Content>,
+    results: mpsc::Receiver<(Content, Preview)>,
+    slots: Vec<video::Slot>,
+    undo: Vec<Deck>,
+    redo: Vec<Deck>,
+    message: String,
+    last_poll: Instant,
+    typing: Option<Instant>,
+    focus: bool,
+    history: bool,
+}
+fn bounds(canvas: Rect, item: &Item, size: Vec2) -> Rect {
+    let z = canvas.width() / 1920.;
+    Rect::from_min_size(
+        canvas.min + vec2(item.x, item.y) * z,
+        size * (item.width * z / size.x),
+    )
+}
+fn paint(p: &Painter, r: Rect, t: TextureId) {
+    p.image(t, r, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), PAPER);
+}
+impl Editor {
+    fn tex(&self, c: &Content) -> Option<&TextureHandle> {
+        self.cache.get(c)?.as_ref()?.as_ref().ok()
+    }
+    fn stop(&mut self) {
+        for v in &mut self.slots {
+            v.stop()
+        }
+    }
+    fn go(&mut self, n: usize) {
+        self.stop();
+        self.n = n.min(self.deck.slides.len() - 1);
+        self.sel = None;
+        self.focus = false;
+    }
+    fn playback(&mut self, id: u64, frame: &mut eframe::Frame) -> Result<()> {
+        if let Some(s) = self.slots.iter_mut().find(|s| s.item == Some(id)) {
+            s.toggle();
+            return Ok(());
+        }
+        let item = self.deck.slides[self.n]
+            .iter()
+            .find(|i| i.id == id)
+            .context("Missing item")?;
+        let Content::Video(path) = &item.content else {
+            return Ok(());
+        };
+        let [w, h] = self
+            .tex(&item.content)
+            .context("Wait for video preview")?
+            .size();
+        if self.slots.iter().all(|s| s.item.is_some()) {
+            self.slots.push(video::Slot::new(frame)?)
+        }
+        self.slots
+            .iter_mut()
+            .find(|s| s.item.is_none())
+            .unwrap()
+            .start(id, &self.dir.join(path), w, h)
+    }
+    fn add(&mut self, c: Content, p: Placement) {
+        self.focus = matches!(c, Content::Latex(_));
+        self.sel = Some(self.deck.add(self.n, c, p));
+    }
+    fn media(&mut self, file: PathBuf, p: Placement) {
+        match import(&self.dir, &file) {
+            Ok(c) => self.add(c, p),
+            Err(e) => self.message = e.to_string(),
+        }
+    }
+    fn remove(&mut self) {
+        if let Some(id) = self.sel.take() {
+            self.deck.slides[self.n].retain(|i| i.id != id);
+            for v in &mut self.slots {
+                if v.item == Some(id) {
+                    v.stop()
+                }
+            }
+        }
+    }
+    fn save(&mut self) {
+        if self.conflict || self.deck == self.saved {
+            return;
+        }
+        match self.deck.save(&self.dir, Some(&self.saved)) {
+            Ok(()) => {
+                if !self.history {
+                    self.undo.push(self.saved.clone());
+                    if self.undo.len() > 80 {
+                        self.undo.remove(0);
+                    }
+                    self.redo.clear();
+                }
+                self.history = false;
+                self.saved = self.deck.clone();
+                self.message.clear();
+            }
+            Err(e) => {
+                self.message = e.to_string();
+                self.conflict = true
+            }
+        }
+    }
+    fn poll(&mut self) {
+        if self.last_poll.elapsed() < Duration::from_millis(500) {
+            return;
+        }
+        self.last_poll = Instant::now();
+        if !self.present
+            && self.deck == self.saved
+            && let Ok(d) = Deck::load(&self.dir)
+            && d != self.saved
+        {
+            self.deck = d.clone();
+            self.saved = d;
+            self.undo.clear();
+            self.redo.clear();
+            self.go(self.n);
+        }
+    }
+    fn prepare(&mut self) {
+        while let Ok((c, r)) = self.results.try_recv() {
+            if let Some(t) = self.cache.get_mut(&c) {
+                *t = Some(r)
+            }
+        }
+        let mut live = HashSet::new();
+        for slide in std::iter::once(&self.deck.slides[self.n]).chain(self.deck.slides.iter()) {
+            for i in slide {
+                let c = &i.content;
+                live.insert(c);
+                if !self.cache.contains_key(c) && self.typing.is_none() {
+                    self.cache.insert(c.clone(), None);
+                    let _ = self.jobs.send(c.clone());
+                }
+            }
+        }
+        self.cache.retain(|c, _| live.contains(c));
+        let ids: HashSet<_> = self.deck.slides.iter().flatten().map(|i| i.id).collect();
+        self.last_good.retain(|id, _| ids.contains(id));
+    }
+    fn header(&mut self, ctx: &eg::Context) {
+        TopBottomPanel::top("top")
+            .exact_height(66.)
+            .frame(
+                Frame::new()
+                    .fill(PAPER)
+                    .inner_margin(Margin::symmetric(22, 0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    let (logo, _) = ui.allocate_exact_size(vec2(32., 32.), Sense::hover());
+                    ui.painter().rect_filled(logo, 8, TEAL);
+                    ui.painter().text(
+                        logo.center(),
+                        Align2::CENTER_CENTER,
+                        "Σ",
+                        FontId::proportional(24.),
+                        PAPER,
+                    );
+                    ui.label(RichText::new("TeXStage").strong().size(21.));
+                    ui.add_space(15.);
+                    ui.label(label(" / "));
+                    ui.label(
+                        RichText::new(
+                            self.dir
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .chars()
+                                .take(22)
+                                .collect::<String>(),
+                        )
+                        .size(15.),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, "▶   Present", true) {
+                            self.present = true;
+                            self.message.clear();
+                            self.stop();
+                            ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
+                        }
+                        ui.add_space(9.);
+                        if button(ui, "Media", false)
+                            && let Some(path) = rfd::FileDialog::new().pick_file()
+                        {
+                            self.media(path, Placement::default())
+                        }
+                        if button(ui, "+  LaTeX", false) {
+                            self.add(
+                                Content::Latex(r"$\displaystyle E=mc^2$".into()),
+                                Placement {
+                                    width: Some(450.),
+                                    ..Default::default()
+                                },
+                            )
+                        }
+                        if button(ui, "+  Slide", false) {
+                            self.deck.slides.insert(self.n + 1, vec![]);
+                            self.go(self.n + 1)
+                        }
+                    });
+                });
+            });
+    }
+    fn rail(&mut self, ctx: &eg::Context) {
+        SidePanel::left("slides")
+            .resizable(false)
+            .exact_width(188.)
+            .frame(Frame::new().fill(PAPER).inner_margin(18))
+            .show(ctx, |ui| {
+                ui.label(label(&format!("SLIDES     {}", self.deck.slides.len())));
+                ui.add_space(7.);
+                ScrollArea::vertical().show(ui, |ui| {
+                    for n in 0..self.deck.slides.len() {
+                        let (r, response) =
+                            ui.allocate_exact_size(vec2(150., 84.375), Sense::click());
+                        if response.clicked() {
+                            self.go(n)
+                        }
+                        let mut removed = false;
+                        response.context_menu(|ui| {
+                            if ui.button("Duplicate slide").clicked() {
+                                let mut copy = self.deck.slides[n].clone();
+                                for item in &mut copy {
+                                    item.id = self.deck.next_id;
+                                    self.deck.next_id += 1;
+                                }
+                                self.deck.slides.insert(n + 1, copy);
+                                self.go(n + 1);
+                                ui.close();
+                            }
+                            if ui.add_enabled(n > 0, Button::new("Move up")).clicked() {
+                                self.deck.slides.swap(n, n - 1);
+                                self.go(n - 1);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    n + 1 < self.deck.slides.len(),
+                                    Button::new("Move down"),
+                                )
+                                .clicked()
+                            {
+                                self.deck.slides.swap(n, n + 1);
+                                self.go(n + 1);
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.deck.slides.len() > 1,
+                                    Button::new("Remove slide"),
+                                )
+                                .clicked()
+                            {
+                                self.deck.slides.remove(n);
+                                self.go(n);
+                                removed = true;
+                                ui.close();
+                            }
+                        });
+                        if removed {
+                            break;
+                        }
+                        ui.painter().rect_filled(r, 4, PAPER);
+                        let p = ui.painter_at(r);
+                        for i in &self.deck.slides[n] {
+                            if let Some(t) = self.tex(&i.content) {
+                                paint(&p, bounds(r, i, t.size_vec2()), t.id())
+                            }
+                        }
+                        let active = n == self.n;
+                        ui.painter().rect_stroke(
+                            r,
+                            4,
+                            if active {
+                                Stroke::new(2.0_f32, TEAL)
+                            } else {
+                                Stroke::new(1.0_f32, LINE)
+                            },
+                            StrokeKind::Inside,
+                        );
+                        ui.label(
+                            RichText::new(format!("{:02}", n + 1))
+                                .size(12.)
+                                .color(if active { TEAL } else { MUTED }),
+                        );
+                        ui.add_space(6.);
+                    }
+                });
+            });
+    }
+    fn panel(&mut self, ctx: &eg::Context, frame: &mut eframe::Frame) {
+        let Some(id) = self.sel else { return };
+        SidePanel::right("properties")
+            .exact_width(264.)
+            .resizable(false)
+            .frame(Frame::new().fill(PAPER).inner_margin(19))
+            .show(ctx, |ui| {
+                let Some(item) = self.deck.slides[self.n].iter_mut().find(|i| i.id == id) else {
+                    return;
+                };
+                let title = match item.content {
+                    Content::Latex(_) => "LaTeX",
+                    Content::Video(_) => "Video",
+                    _ => "Image",
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).size(20.).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("×").clicked() {
+                            self.sel = None;
+                        }
+                    });
+                });
+                ui.add_space(10.);
+                let mut play = false;
+                match &mut item.content {
+                    Content::Latex(s) => {
+                        ui.label(label("SOURCE"));
+                        let text = ui.add(
+                            TextEdit::multiline(s)
+                                .code_editor()
+                                .desired_rows(7)
+                                .desired_width(204.)
+                                .margin(9),
+                        );
+                        if self.focus {
+                            text.request_focus();
+                            self.focus = false
+                        }
+                        if let Some(Some(Err(e))) = self.cache.get(&item.content) {
+                            ui.colored_label(Color32::DARK_RED, e);
+                        }
+                        if text.changed() {
+                            self.typing = Some(Instant::now());
+                        }
+                    }
+                    Content::Image(path) | Content::Video(path) => {
+                        ui.label(path.as_str());
+                        if title == "Video" {
+                            let playing =
+                                self.slots.iter().any(|v| v.item == Some(id) && !v.paused);
+                            play = button(ui, if playing { "Pause" } else { "Play" }, false)
+                        }
+                    }
+                }
+                ui.add_space(12.);
+                ui.separator();
+                ui.add_space(8.);
+                ui.label(label("PLACEMENT"));
+                Grid::new("position")
+                    .spacing(vec2(18., 12.))
+                    .show(ui, |ui| {
+                        for (key, v) in [
+                            ("X", &mut item.x),
+                            ("Y", &mut item.y),
+                            ("Width", &mut item.width),
+                        ] {
+                            ui.label(key);
+                            let mut drag = DragValue::new(v).speed(1.).suffix(" px");
+                            if key == "Width" {
+                                drag = drag.range(1.0..=7680.)
+                            }
+                            ui.add_sized([132., 28.], drag);
+                            ui.end_row();
+                        }
+                    });
+                ui.add_space(15.);
+                if button(ui, "Remove", false) {
+                    self.remove()
+                }
+                if play && let Err(e) = self.playback(id, frame) {
+                    self.message = e.to_string()
+                }
+            });
+    }
+    fn canvas(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let area = ui.max_rect().shrink(if self.present { 0. } else { 40. });
+        let z = (area.width() / 1920.).min(area.height() / 1080.);
+        let r = Rect::from_center_size(area.center(), vec2(1920., 1080.) * z);
+        if !self.present {
+            for i in 1..=7 {
+                ui.painter().rect_filled(
+                    r.expand(i as f32).translate(vec2(0., 3.)),
+                    4,
+                    Color32::from_black_alpha(2),
+                );
+            }
+            let bg = ui.interact(r, Id::new("paper"), Sense::click());
+            if bg.clicked() {
+                self.sel = None
+            }
+            if self.deck.slides[self.n].is_empty() {
+                ui.painter().rect_filled(r, 1, PAPER);
+                ui.painter().text(
+                    r.center() - vec2(0., 20.),
+                    Align2::CENTER_CENTER,
+                    "Drop a video or image here",
+                    FontId::proportional(22.),
+                    INK,
+                );
+                ui.painter().text(
+                    r.center() + vec2(0., 17.),
+                    Align2::CENTER_CENTER,
+                    "Use + LaTeX for text, equations and diagrams",
+                    FontId::proportional(15.),
+                    MUTED,
+                );
+            }
+            let (files, at) = ui.input(|i| (i.raw.dropped_files.clone(), i.pointer.latest_pos()));
+            for file in files {
+                if let Some(path) = file.path {
+                    let a = (at.unwrap_or(r.center()) - r.min) / z;
+                    self.media(
+                        path,
+                        Placement {
+                            x: Some((a.x - 350.).clamp(0., 1220.)),
+                            y: Some((a.y - 197.).clamp(0., 680.)),
+                            width: None,
+                        },
+                    );
+                }
+            }
+        }
+        let p = ui.painter_at(r);
+        if self.present || !self.deck.slides[self.n].is_empty() {
+            p.rect_filled(r, 0, PAPER);
+        }
+        if self.present {
+            let pending = self
+                .deck
+                .slides
+                .iter()
+                .flatten()
+                .find(|i| self.tex(&i.content).is_none());
+            if let Some(item) = pending {
+                let msg = match self.cache.get(&item.content) {
+                    Some(Some(Err(e))) => format!("Item {} · {}   (Esc to edit)", item.id, e),
+                    _ => "Preparing slides…".into(),
+                };
+                p.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    msg,
+                    FontId::proportional(18.),
+                    MUTED,
+                );
+                return;
+            }
+        }
+        let mut play = vec![];
+        for item in &mut self.deck.slides[self.n] {
+            let id = item.id;
+            let preview = self.cache.get(&item.content).and_then(|t| t.as_ref());
+            let tex = preview.and_then(|a| a.as_ref().ok());
+            if matches!(item.content, Content::Latex(_))
+                && let Some(t) = tex
+            {
+                self.last_good.insert(id, t.clone());
+            }
+            let tex = tex.or_else(|| self.last_good.get(&id));
+            let size = tex.map_or(vec2(5., 1.), |t| t.size_vec2());
+            let rect = bounds(r, item, size);
+            if let Some(t) = tex {
+                let mut tid = t.id();
+                if let Some(slot) = self.slots.iter_mut().find(|s| s.item == Some(id)) {
+                    match slot.draw() {
+                        Ok(true) => tid = slot.id,
+                        Ok(false) => (),
+                        Err(e) => {
+                            slot.stop();
+                            self.message = e.to_string();
+                        }
+                    }
+                } else if self.present
+                    && matches!(item.content, Content::Video(_))
+                    && self.message.is_empty()
+                {
+                    play.push(id)
+                }
+                paint(&p, rect, tid);
+            } else if !self.present {
+                let msg = match preview {
+                    Some(Err(e)) => e.as_str(),
+                    _ => "Rendering…",
+                };
+                p.rect_filled(rect, 4, BG);
+                p.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    msg,
+                    FontId::proportional(14.),
+                    MUTED,
+                );
+            }
+            if self.present {
+                continue;
+            }
+            let response = ui
+                .interact(
+                    rect.intersect(r),
+                    Id::new(("item", id)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(CursorIcon::Grab);
+            if response.clicked() || response.dragged() {
+                self.sel = Some(id)
+            }
+            if response.double_clicked() {
+                if matches!(item.content, Content::Video(_)) {
+                    play.push(id)
+                } else {
+                    self.focus = true
+                }
+            }
+            if response.dragged() {
+                let d = response.drag_delta() / z;
+                item.x += d.x;
+                item.y += d.y;
+            }
+            if self.sel == Some(id) {
+                ui.painter().rect_stroke(
+                    rect.expand(4.),
+                    2,
+                    Stroke::new(1.5_f32, TEAL),
+                    StrokeKind::Outside,
+                );
+                let h = Rect::from_center_size(rect.max + vec2(4., 4.), Vec2::splat(11.));
+                ui.painter().rect_filled(h, 3, TEAL);
+                let drag = ui
+                    .interact(h.expand(4.), Id::new(("resize", id)), Sense::drag())
+                    .on_hover_cursor(CursorIcon::ResizeNwSe);
+                if drag.dragged() {
+                    item.width = (item.width + drag.drag_delta().x / z).clamp(10., 7680.)
+                }
+            } else if response.hovered() {
+                p.rect_stroke(
+                    rect.expand(3.),
+                    2,
+                    Stroke::new(1.0_f32, TEAL),
+                    StrokeKind::Outside,
+                );
+            }
+        }
+        for id in play {
+            if let Err(e) = self.playback(id, frame) {
+                self.message = e.to_string()
+            }
+        }
+    }
+}
+impl eframe::App for Editor {
+    fn update(&mut self, ctx: &eg::Context, frame: &mut eframe::Frame) {
+        if self
+            .typing
+            .is_some_and(|t| t.elapsed() > Duration::from_millis(380))
+        {
+            self.typing = None;
+        }
+        self.poll();
+        self.prepare();
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.present {
+                self.present = false;
+                self.stop();
+                ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false))
+            }
+            self.sel = None;
+        }
+        if !ctx.wants_keyboard_input() {
+            if ctx.input(|i| i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown))
+                && self.n + 1 < self.deck.slides.len()
+            {
+                self.go(self.n + 1)
+            }
+            if ctx.input(|i| i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp))
+                && self.n > 0
+            {
+                self.go(self.n - 1)
+            }
+            if self.present {
+                if ctx.input(|i| i.key_pressed(Key::Space)) {
+                    for s in &mut self.slots {
+                        s.toggle()
+                    }
+                }
+            } else {
+                if ctx.input(|i| i.key_pressed(Key::Delete)) {
+                    self.remove()
+                }
+                if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z)) {
+                    let redo = ctx.input(|i| i.modifiers.shift);
+                    let d = if redo {
+                        self.redo.pop()
+                    } else {
+                        self.undo.pop()
+                    };
+                    if let Some(d) = d {
+                        if redo {
+                            self.undo.push(self.deck.clone())
+                        } else {
+                            self.redo.push(self.deck.clone())
+                        }
+                        self.deck = d;
+                        self.history = true;
+                        self.go(self.n);
+                    }
+                }
+            }
+        }
+        if !self.present {
+            self.header(ctx);
+            TopBottomPanel::bottom("status")
+                .exact_height(34.)
+                .frame(
+                    Frame::new()
+                        .fill(PAPER)
+                        .inner_margin(Margin::symmetric(20, 0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.label(label(&format!(
+                            "Slide {} of {}      /      1920 × 1080",
+                            self.n + 1,
+                            self.deck.slides.len()
+                        )));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if self.conflict {
+                                if ui.button("Reload disk").clicked()
+                                    && let Ok(d) = Deck::load(&self.dir)
+                                {
+                                    self.saved = d.clone();
+                                    self.deck = d;
+                                    self.go(self.n);
+                                    self.history = false;
+                                    self.undo.clear();
+                                    self.redo.clear();
+                                    self.conflict = false;
+                                    self.message.clear();
+                                }
+                                if ui.button("Save copy").clicked()
+                                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                {
+                                    match self.deck.copy_to(&self.dir, &dir) {
+                                        Ok(()) => {
+                                            self.message =
+                                                "Copy saved. Reload disk to continue.".into();
+                                        }
+                                        Err(e) => self.message = e.to_string(),
+                                    }
+                                }
+                                ui.colored_label(Color32::DARK_RED, &self.message);
+                            } else if !self.message.is_empty() {
+                                if ui.small_button("×").clicked() {
+                                    self.message.clear()
+                                }
+                                ui.colored_label(Color32::DARK_RED, &self.message);
+                            } else {
+                                ui.label(label(if self.saved == self.deck {
+                                    "Saved"
+                                } else {
+                                    "Editing"
+                                }));
+                            }
+                        });
+                    });
+                });
+            self.rail(ctx);
+            self.panel(ctx, frame);
+        }
+        CentralPanel::default()
+            .frame(Frame::new().fill(if self.present { Color32::BLACK } else { BG }))
+            .show(ctx, |ui| self.canvas(ui, frame));
+        if ctx.input(|i| i.viewport().close_requested())
+            || (!ctx.input(|i| i.pointer.any_down()) && self.typing.is_none())
+        {
+            self.save()
+        }
+        if self.conflict && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        if self.slots.iter().any(|s| s.item.is_some() && !s.paused) {
+            ctx.request_repaint()
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(120))
+        }
+    }
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.stop()
+    }
+}
