@@ -1,4 +1,5 @@
 mod agent;
+mod codex;
 mod guides;
 mod text;
 use text::{Style as BoxStyle, TextBox};
@@ -33,6 +34,11 @@ struct Args {
 #[derive(Subcommand)]
 enum Action {
     Mcp,
+    ReadRequest {
+        id: u64,
+    },
+    Propose,
+    Chats,
     New,
     Demo,
     Show,
@@ -419,6 +425,18 @@ fn main() -> Result<()> {
         slide,
         action,
     } = Args::parse();
+    if let Some(Action::ReadRequest { id }) = action {
+        return agent::read_request(&dir, id);
+    }
+    if matches!(action, Some(Action::Propose)) {
+        return agent::propose(&dir);
+    }
+    if matches!(action, Some(Action::Chats)) {
+        for t in codex::list()? {
+            println!("{}  {}", t.id, t.label());
+        }
+        return Ok(());
+    }
     if matches!(action, Some(Action::Mcp)) {
         return agent::serve(&dir);
     }

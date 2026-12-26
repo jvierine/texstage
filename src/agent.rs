@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::{
     io::{self, BufRead},
-    process::{Child, Stdio},
+    process::Child,
     time::{Duration, Instant},
 };
 
@@ -96,6 +96,10 @@ fn call(root: &Path, method: &str, args: &Value) -> Result<String> {
             loop {
                 if pending.exists() {
                     let r: Request = serde_json::from_slice(&fs::read(&pending)?)?;
+                    ensure!(
+                        args["id"].as_u64().is_none_or(|i| i == r.id),
+                        "Request cancelled or superseded"
+                    );
                     if !root.join(format!("reply-{}", r.id)).exists() {
                         fs::write(root.join(format!("read-{}", r.id)), [])?;
                         return Ok(serde_json::to_string(&r)?);
@@ -177,12 +181,42 @@ pub fn serve(root: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn read_request(root: &Path, id: u64) -> Result<()> {
+    let r = call(root, "get_request", &json!({"id":id}))?;
+    ensure!(
+        r != "No pending request",
+        "Request closed or already answered"
+    );
+    println!("{r}");
+    Ok(())
+}
+pub fn propose(root: &Path) -> Result<()> {
+    let data: Value = serde_json::from_reader(io::stdin().lock())?;
+    println!("{}", call(root, "propose", &data)?);
+    Ok(())
+}
+fn message(dir: &Path, id: u64) -> String {
+    let quoted = format!(
+        "'{}'",
+        dir.display().to_string().replace(char::from(39), "'\\''")
+    );
+    format!(
+        r#"TeXStage edit request {id}. Read my instructions and slide JSON by running: texstage {quoted} read-request {id}
+If it fails, stop. Return the result by piping JSON on stdin to: texstage {quoted} propose
+JSON shape: {{"id":{id},"summary":"short explanation","slides":[[...items...]]}}. Omit slides for a text answer. Return all slides in the supplied scope, preserving other items and IDs. Use id 0 for new items. Never change files directly. The user reviews the proposal in TeXStage."#
+    )
+}
 pub struct Panel {
     pub open: bool,
     root: tempfile::TempDir,
     prompt: String,
     whole: bool,
-    auto: bool,
+    chats: Vec<codex::Thread>,
+    selected: Option<codex::Thread>,
+    lookup: Option<std::thread::JoinHandle<Result<Vec<codex::Thread>>>>,
+    loaded: bool,
+    sent: Instant,
+    status: String,
     serial: u64,
     task: Option<Request>,
     reply: Option<Proposal>,
@@ -197,11 +231,16 @@ impl Panel {
             .tempdir()?;
         fs::write(root.path().join("session"), [])?;
         Ok(Self {
-            open: false,
+            open: std::env::var_os("TEXSTAGE_SHOW_AGENT").is_some(),
             root,
             prompt: String::new(),
             whole: false,
-            auto: true,
+            chats: vec![],
+            selected: None,
+            lookup: None,
+            loaded: false,
+            sent: Instant::now(),
+            status: String::new(),
             serial: 0,
             task: None,
             reply: None,
@@ -242,34 +281,71 @@ impl Panel {
             },
         };
         write_json(dir, "request", &req)?;
-        if self.auto && !self.attached() {
-            let exe = std::env::current_exe()?;
-            let config = format!(
-                "mcp_servers.texstage={{command={},args=[{},\"mcp\"]}}",
-                json!(exe),
-                json!(dir)
-            );
-            let child=Command::new("codex").current_dir(dir)
- .args(["exec","--ephemeral","--ignore-user-config","--skip-git-repo-check","--sandbox","read-only","--no-subagents","-c",&config,
- "Use only the texstage MCP tools. Call get_request now, fulfill the request, and call propose with your result. No shell commands or file editing."])
- .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-            match child {
-                Ok(c) => self.child = Some(c),
+        if self.attached() {
+            self.status = "Sent to MCP".into();
+        } else if let Some(thread) = &self.selected {
+            let text = message(dir, req.id);
+            match codex::queue(&thread.id, &text) {
+                Ok(child) => {
+                    self.child = Some(child);
+                    self.status = "Sending…".into();
+                }
                 Err(e) => {
                     let _ = fs::remove_file(dir.join("request"));
-                    bail!("Could not start Codex: {e}")
+                    return Err(e);
                 }
             }
+        } else {
+            let _ = fs::remove_file(dir.join("request"));
+            bail!("Choose an existing Codex chat first.")
         }
+        self.sent = Instant::now();
         self.task = Some(req);
         self.notice.clear();
         Ok(())
     }
     fn poll(&mut self) {
+        if self.lookup.as_ref().is_some_and(|j| j.is_finished()) {
+            match self.lookup.take().unwrap().join() {
+                Ok(Ok(chats)) => {
+                    self.chats = chats;
+                    if self.selected.is_none()
+                        && let Ok(id) = std::env::var("CODEX_THREAD_ID")
+                    {
+                        self.selected = self.chats.iter().find(|t| t.id == id).cloned();
+                    }
+                    if self.chats.is_empty() {
+                        self.notice = "No recent local Codex chats found.".into();
+                    }
+                }
+                Ok(Err(e)) => self.notice = e.to_string(),
+                Err(_) => self.notice = "Chat discovery failed".into(),
+            }
+        }
         if let Some(c) = &mut self.child
-            && let Ok(Some(_)) = c.try_wait()
+            && let Ok(Some(status)) = c.try_wait()
         {
-            self.child = None;
+            let output = self.child.take().unwrap().wait_with_output();
+            if status.success() {
+                self.status = "Queued".into();
+            } else {
+                self.status = "Queue failed".into();
+                let error = output
+                    .ok()
+                    .map(|out| {
+                        String::from_utf8_lossy(&out.stderr)
+                            .trim()
+                            .chars()
+                            .take(240)
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
+                self.notice = if error.is_empty() {
+                    "Delivery timed out. Check the chat before retrying.".into()
+                } else {
+                    error
+                };
+            }
         }
         let Some(req) = &self.task else { return };
         if self.reply.is_some() {
@@ -280,10 +356,50 @@ impl Panel {
             && let Ok(reply) = serde_json::from_slice(&data)
         {
             self.reply = Some(reply);
-        } else if self.child.is_none() && !self.attached() && self.auto {
-            self.notice =
-                "Codex exited without a proposal. Check your CLI login or attach an MCP client."
-                    .into();
+            self.notice.clear();
+        } else if self.sent.elapsed() > Duration::from_secs(20) && self.notice.is_empty() {
+            self.notice = if dir.join(format!("read-{}", req.id)).exists() {
+                "Codex read the slide. You can keep editing while it works."
+            } else {
+                "No receipt yet. Check the queue in Codex or copy the request into the chat."
+            }
+            .into()
+        }
+    }
+    fn refresh(&mut self) {
+        self.loaded = true;
+        self.notice.clear();
+        self.lookup = Some(std::thread::spawn(codex::list));
+    }
+    fn choose_chat(&mut self, ui: &mut eg::Ui) {
+        eg::ComboBox::from_id_salt("codex-thread")
+            .width(270.)
+            .selected_text(
+                self.selected
+                    .as_ref()
+                    .map(|v| v.label())
+                    .unwrap_or_else(|| "Choose Codex chat…".into()),
+            )
+            .show_ui(ui, |ui| {
+                ui.label("Recent local chats");
+                for chat in &self.chats {
+                    if ui
+                        .selectable_label(
+                            self.selected.as_ref().is_some_and(|c| c.id == chat.id),
+                            chat.label(),
+                        )
+                        .on_hover_text(&chat.id)
+                        .clicked()
+                    {
+                        self.selected = Some(chat.clone());
+                        self.notice.clear();
+                    }
+                }
+            });
+        if self.lookup.is_some() {
+            ui.spinner();
+        } else if ui.button("Refresh").clicked() {
+            self.refresh();
         }
     }
     pub fn show(
@@ -297,12 +413,15 @@ impl Panel {
         if !self.open {
             return None;
         }
+        if !self.loaded && !self.attached() {
+            self.refresh();
+        }
         let mut apply = None;
         eg::TopBottomPanel::bottom("agent")
             .frame(eg::Frame::new().inner_margin(12).fill(eg::Color32::WHITE))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong("Ask agent");
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Agent");
                     if let Some(task) = &self.task {
                         ui.label(if task.whole_deck {
                             "Whole deck".into()
@@ -310,12 +429,22 @@ impl Panel {
                             format!("Slide {}", task.slide)
                         });
                         let read = self.root.path().join(format!("read-{}", task.id)).exists();
+                        if let Some(thread) = &self.selected
+                            && self.status != "Sent to MCP"
+                        {
+                            ui.label(thread.label());
+                        }
                         if self.reply.is_none() {
-                            ui.label(if read {
-                                "Request read"
-                            } else {
-                                "Waiting for agent"
-                            });
+                            ui.label(if read { "Read" } else { &self.status });
+                            if ui
+                                .button("Copy request")
+                                .on_hover_text("Paste in Codex if it has not picked up the queue")
+                                .clicked()
+                            {
+                                ctx.copy_text(message(self.root.path(), task.id));
+                            }
+                        } else {
+                            ui.label("Proposal ready");
                         }
                         if ui
                             .button(if self.reply.is_some() {
@@ -333,7 +462,7 @@ impl Panel {
                         if self.attached() {
                             ui.label("MCP connected");
                         } else {
-                            ui.checkbox(&mut self.auto, "Use Codex CLI");
+                            self.choose_chat(ui);
                         }
                         if ui.button("Copy MCP command").clicked() {
                             ctx.copy_text(format!("texstage {} mcp", self.root.path().display()));
@@ -407,12 +536,34 @@ impl Drop for Panel {
 mod tests {
     use super::*;
     #[test]
+    fn stale_queue_message_cannot_read_newer_request() -> Result<()> {
+        let mut panel = Panel::new()?;
+        let deck = Deck::blank();
+        assert!(panel.send(&deck, 0, None).is_err());
+        let lock = fs::File::open(panel.root.path().join("session"))?;
+        lock.lock()?;
+        panel.send(&deck, 0, None)?;
+        let old = panel.serial;
+        panel.reset();
+        panel.send(&deck, 0, None)?;
+        assert!(call(panel.root.path(), "get_request", &json!({"id":old})).is_err());
+        assert!(
+            !panel
+                .root
+                .path()
+                .join(format!("read-{}", panel.serial))
+                .exists()
+        );
+        Ok(())
+    }
+    #[test]
     fn scoped_request_review_and_conflict() -> Result<()> {
         let mut d = Deck::blank();
         d.add(0, Content::Latex("private".into()), Placement::default());
         d.slides.push(vec![]);
         let mut panel = Panel::new()?;
-        panel.auto = false;
+        let lock = fs::File::open(panel.root.path().join("session"))?;
+        lock.lock()?;
         panel.prompt = "Add a title".into();
         panel.send(&d, 1, None)?;
         let root = panel.root.path().to_owned();
