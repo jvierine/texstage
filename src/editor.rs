@@ -26,10 +26,65 @@ fn button(ui: &mut Ui, s: &str, primary: bool) -> bool {
     )
     .clicked()
 }
+// egui subtracts predicted_dt from timed repaint requests.
+fn animate(ctx: &eg::Context) {
+    let delay = ctx.input(|i| i.predicted_dt + 1. / 60.);
+    ctx.request_repaint_after(Duration::from_secs_f32(delay));
+}
+
+enum FileJob {
+    Import(Option<PathBuf>, Placement, usize, usize, Option<u64>),
+    Export(Deck),
+    Copy(Deck),
+}
+enum FileResult {
+    Imported(Content, Placement, usize, usize, Option<u64>),
+    Exported(Deck),
+    Copied,
+    Cancelled,
+}
+impl FileJob {
+    fn run(self, dir: &Path) -> Result<FileResult> {
+        match self {
+            Self::Import(file, p, n, count, anchor) => {
+                if let Some(path) = file.or_else(|| rfd::FileDialog::new().pick_file()) {
+                    return Ok(FileResult::Imported(
+                        import(dir, &path, 1)?,
+                        p,
+                        n,
+                        count,
+                        anchor,
+                    ));
+                }
+            }
+            Self::Export(deck) => {
+                if let Some(file) = rfd::FileDialog::new()
+                    .set_file_name("index.html")
+                    .add_filter("HTML", &["html"])
+                    .save_file()
+                {
+                    web::export(dir, &deck, &file, false)?;
+                    return Ok(FileResult::Exported(deck));
+                }
+            }
+            Self::Copy(deck) => {
+                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                    deck.copy_to(dir, &folder)?;
+                    return Ok(FileResult::Copied);
+                }
+            }
+        }
+        Ok(FileResult::Cancelled)
+    }
+}
 pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
     let opts = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
+        // A hidden Wayland surface may not receive another frame callback.
+        // Do not hold the event loop inside eglSwapBuffers while it waits.
+        vsync: std::env::var_os("WAYLAND_DISPLAY").is_none(),
         viewport: ViewportBuilder::default()
+            .with_app_id("texstage")
             .with_inner_size([1320., 810.])
             .with_min_inner_size([820., 510.])
             .with_fullscreen(present),
@@ -103,7 +158,8 @@ pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
                 undo: vec![],
                 redo: vec![],
                 message: String::new(),
-                export: None,
+                file_job: None,
+                files: Default::default(),
                 exported: false,
                 last_poll: Instant::now(),
                 typing: None,
@@ -136,7 +192,8 @@ struct Editor {
     undo: Vec<Deck>,
     redo: Vec<Deck>,
     message: String,
-    export: Option<std::thread::JoinHandle<Result<()>>>,
+    file_job: Option<std::thread::JoinHandle<Result<FileResult>>>,
+    files: std::collections::VecDeque<FileJob>,
     exported: bool,
     last_poll: Instant,
     typing: Option<Instant>,
@@ -202,10 +259,60 @@ impl Editor {
         self.sel = Some(self.deck.add(self.n, c, p));
         self.inline = self.sel.filter(|_| inline);
     }
-    fn media(&mut self, file: PathBuf, p: Placement) {
-        match import(&self.dir, &file, 1) {
-            Ok(c) => self.add(c, p),
-            Err(e) => self.message = e.to_string(),
+    fn media(&mut self, file: Option<PathBuf>, p: Placement) {
+        let anchor = self.deck.slides[self.n].first().map(|i| i.id);
+        self.files.push_back(FileJob::Import(
+            file,
+            p,
+            self.n,
+            self.deck.slides.len(),
+            anchor,
+        ));
+    }
+    fn busy(&self) -> bool {
+        self.file_job.is_some() || !self.files.is_empty()
+    }
+    fn poll_files(&mut self, ctx: &eg::Context) {
+        if self.file_job.as_ref().is_some_and(|h| h.is_finished())
+            && self.drag.is_none()
+            && self.typing.is_none()
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            match self.file_job.take().unwrap().join() {
+                Ok(Ok(FileResult::Imported(content, p, n, count, anchor))) => {
+                    let target = match anchor {
+                        Some(id) => self
+                            .deck
+                            .slides
+                            .iter()
+                            .position(|s| s.iter().any(|i| i.id == id)),
+                        None => (count == self.deck.slides.len()).then_some(n),
+                    };
+                    if let Some(index) = target.filter(|_| !self.conflict) {
+                        if index == self.n && !self.present {
+                            self.add(content, p);
+                        } else {
+                            self.deck.add(index, content, p);
+                        }
+                        self.save();
+                    } else {
+                        self.message = "Import target changed. Place the file again.".into();
+                    }
+                }
+                Ok(Ok(FileResult::Exported(deck))) => self.exported = self.deck == deck,
+                Ok(Ok(FileResult::Copied)) => {
+                    self.message = "Copy saved. Reload disk to continue.".into()
+                }
+                Ok(Ok(FileResult::Cancelled)) => (),
+                Ok(Err(e)) => self.message = e.to_string(),
+                Err(_) => self.message = "File operation interrupted".into(),
+            }
+        }
+        if self.file_job.is_none()
+            && let Some(job) = self.files.pop_front()
+        {
+            let dir = self.dir.clone();
+            self.file_job = Some(std::thread::spawn(move || job.run(&dir)));
         }
     }
     fn remove(&mut self) {
@@ -342,25 +449,13 @@ impl Editor {
                 ui.close();
             }
             ui.separator();
-            if self.export.is_none()
-                && ui.button("Export HTML…").clicked()
-                && let Some(file) = rfd::FileDialog::new()
-                    .set_file_name("index.html")
-                    .add_filter("HTML", &["html"])
-                    .save_file()
+            if ui
+                .add_enabled(!self.busy(), Button::new("Export HTML…"))
+                .clicked()
             {
                 ui.close();
-                let d = self.deck.clone();
-                let dir = self.dir.clone();
                 self.exported = false;
-                self.export = Some(std::thread::spawn(move || {
-                    web::export(&dir, &d, &file, false)
-                }));
-            }
-
-            if self.export.is_some() {
-                ui.spinner();
-                ui.label("Exporting HTML…");
+                self.files.push_back(FileJob::Export(self.deck.clone()));
             }
             ui.separator();
             ui.checkbox(&mut self.snap, "Alignment guides")
@@ -426,10 +521,11 @@ impl Editor {
                         if button(ui, "Agent", false) {
                             self.agent.open = !self.agent.open;
                         }
-                        if button(ui, "Place…", false)
-                            && let Some(path) = rfd::FileDialog::new().pick_file()
+                        if ui
+                            .add_enabled_ui(!self.busy(), |ui| button(ui, "Place…", false))
+                            .inner
                         {
-                            self.media(path, Placement::default())
+                            self.media(None, Placement::default())
                         }
                         for (name, style) in
                             [("Bullets", BoxStyle::Bullets), ("Text", BoxStyle::Body)]
@@ -876,7 +972,7 @@ impl Editor {
                 if let Some(path) = file.path {
                     let a = (at.unwrap_or(r.center()) - r.min) / z;
                     self.media(
-                        path,
+                        Some(path),
                         Placement {
                             x: Some((a.x - 350.).clamp(0., 1220.)),
                             y: Some((a.y - 197.).clamp(0., 680.)),
@@ -1064,7 +1160,7 @@ impl Editor {
                                             ),
                                         );
                                     }
-                                    ui.ctx().request_repaint();
+                                    animate(ui.ctx());
                                 }
                                 Err(e) => {
                                     self.message = e.to_string();
@@ -1167,19 +1263,23 @@ impl eframe::App for Editor {
         {
             self.typing = None;
         }
-        if self.export.as_ref().is_some_and(|h| h.is_finished()) {
-            match self.export.take().unwrap().join() {
-                Ok(Ok(())) => self.exported = true,
-                Ok(Err(e)) => self.message = e.to_string(),
-                Err(_) => self.message = "Export interrupted".into(),
-            }
-        }
+        self.poll_files(ctx);
         self.poll();
         if !self.present {
             let can_undo = !ctx.wants_keyboard_input() || self.agent.prompt_has_focus(ctx);
-            if can_undo && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z)) {
-                let redo = ctx.input(|i| i.modifiers.shift);
-                ctx.input_mut(|i| i.consume_key(eg::Modifiers::COMMAND, Key::Z));
+            // Use modifiers at key-down, even if Ctrl was released before this frame.
+            let shortcut = can_undo
+                .then(|| {
+                    ctx.input_mut(|i| {
+                        [true, false].into_iter().find(|&redo| {
+                            let mut modifiers = eg::Modifiers::COMMAND;
+                            modifiers.shift = redo;
+                            i.consume_key(modifiers, Key::Z)
+                        })
+                    })
+                })
+                .flatten();
+            if let Some(redo) = shortcut {
                 self.restore(redo);
             } else if let Some(next) = self.agent.advance(&self.deck, self.agent_ready(ctx)) {
                 self.apply_agent(next);
@@ -1294,16 +1394,11 @@ impl eframe::App for Editor {
                                     self.conflict = false;
                                     self.message.clear();
                                 }
-                                if ui.button("Save copy").clicked()
-                                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                if ui
+                                    .add_enabled(!self.busy(), Button::new("Save copy"))
+                                    .clicked()
                                 {
-                                    match self.deck.copy_to(&self.dir, &dir) {
-                                        Ok(()) => {
-                                            self.message =
-                                                "Copy saved. Reload disk to continue.".into();
-                                        }
-                                        Err(e) => self.message = e.to_string(),
-                                    }
+                                    self.files.push_back(FileJob::Copy(self.deck.clone()));
                                 }
                                 ui.colored_label(Color32::DARK_RED, &self.message);
                             } else if !self.message.is_empty() {
@@ -1312,8 +1407,8 @@ impl eframe::App for Editor {
                                 }
                                 ui.colored_label(Color32::DARK_RED, &self.message);
                             } else {
-                                ui.label(label(if self.export.is_some() {
-                                    "Exporting HTML…"
+                                ui.label(label(if self.busy() {
+                                    "Working on files…"
                                 } else if self.exported {
                                     "HTML exported"
                                 } else if self.saved == self.deck {
@@ -1342,12 +1437,11 @@ impl eframe::App for Editor {
         {
             self.save()
         }
-        if (self.conflict || self.export.is_some()) && ctx.input(|i| i.viewport().close_requested())
-        {
+        if (self.conflict || self.busy()) && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         if self.slots.iter().any(|s| s.item.is_some() && !s.paused) {
-            ctx.request_repaint()
+            animate(ctx)
         } else {
             ctx.request_repaint_after(Duration::from_millis(120))
         }
