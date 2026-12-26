@@ -12,5 +12,8 @@ tempfile="3"
 image={version="0.25", default-features=false, features=["png","jpeg","webp"]}
 clap={version="4",features=["derive"]}
 rfd={version="0.15",default-features=false,features=["gtk3"]}
+wasmi = "0.46"
+base64 = "0.22"
+tiny-skia = "0.11"
 [build-dependencies]
 cc="1"

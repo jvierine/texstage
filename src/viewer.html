@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TeXStage</title>
+<style>
+body{margin:0;background:#101721;display:grid;place-items:center;height:100vh;height:100dvh;overflow:hidden}
+main{position:relative;width:min(100vw,177.77778vh);width:min(100vw,177.77778dvh);aspect-ratio:16/9;overflow:hidden;background:white}
+section{position:absolute;inset:0}
+img,video,canvas{position:absolute;user-select:none;pointer-events:none}
+canvas,video{pointer-events:auto;touch-action:none}
+nav{position:fixed;bottom:16px;display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:16px;background:#17293ded;color:white;font:14px system-ui;transition:opacity .2s}
+nav.idle:not(:hover):not(:focus-within){opacity:0}
+button{border:0;background:transparent;color:inherit;font:inherit;font-size:19px;border-radius:10px;min-width:38px;height:36px;cursor:pointer}
+button:hover{background:#297c77}button:disabled{opacity:.4}
+</style>
+<main><!--slides--></main>
+<nav><button aria-label="Previous">‹</button><span></span><button aria-label="Next">›</button><button aria-label="Fullscreen">⛶</button></nav>
+<script>
+"use strict";
+const slides=[...document.querySelectorAll('section')],nav=document.querySelector('nav');
+const [back,next,full]=nav.querySelectorAll('button');
+let index=-1,timer;
+function wake(){
+  nav.classList.remove('idle');
+  clearTimeout(timer);
+  timer=setTimeout(()=>nav.classList.add('idle'),2300);
+}
+function fullscreen(){
+  if(document.fullscreenElement) document.exitFullscreen();
+  else if(document.documentElement.requestFullscreen) document.documentElement.requestFullscreen();
+  else if(document.documentElement.webkitRequestFullscreen) document.documentElement.webkitRequestFullscreen();
+}
+function play(video){
+  video.play().catch(()=>{video.controls=true});
+}
+function show(n){
+  n=Math.max(0,Math.min(slides.length-1,n));
+  if(index===n)return;
+  if(index>=0){
+    slides[index].hidden=true;
+    for(const v of slides[index].querySelectorAll('video'))v.pause();
+  }
+  index=n;
+  const slide=slides[n];
+  slide.hidden=false;
+  back.disabled=n===0;next.disabled=n===slides.length-1;
+  nav.querySelector('span').textContent=(n+1)+' / '+slides.length;
+  for(const v of slide.querySelectorAll('video')){
+    v.currentTime=0;play(v);
+  }
+  for(const canvas of slide.querySelectorAll('canvas'))animate(canvas);
+  wake();
+}
+function animate(canvas){
+  const fallback=canvas.previousElementSibling;
+  const fail=()=>{fallback.hidden=false;canvas.hidden=true};
+  if(canvas.resume){canvas.resume();return}
+  const gl=canvas.getContext('webgl2',{antialias:true});
+  if(!gl)return;
+  const pointer=[.5,.5,0];
+  canvas.onpointermove=e=>{
+    const r=canvas.getBoundingClientRect();
+    pointer[0]=(e.clientX-r.left)/r.width;
+    pointer[1]=(e.clientY-r.top)/r.height;
+  };
+  canvas.onpointerdown=e=>{canvas.onpointermove(e);pointer[2]=1};
+  canvas.onpointerup=canvas.onpointercancel=()=>pointer[2]=0;
+  canvas.onpointerleave=()=>pointer.splice(0,3,.5,.5,0);
+  const program=gl.createProgram();
+  function shader(type,src){
+    const s=gl.createShader(type);
+    gl.shaderSource(s,'#version 300 es\n'+src);gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(s));
+    gl.attachShader(program,s);
+  }
+  shader(gl.VERTEX_SHADER,[
+    'layout(location=0) in vec4 ends; layout(location=1) in vec4 style; out vec3 color;',
+    'void main(){vec2 d=ends.zw-ends.xy; vec2 t=d/max(length(d),.00001);',
+    'vec2 a=gl_VertexID<2?ends.xy-t*.3:ends.zw+t*.3;',
+    'a+=vec2(-t.y,t.x)*style.x*(gl_VertexID%2==0?-.5:.5);',
+    'gl_Position=vec4(a/vec2(480.,-270.)+vec2(-1.,1.),0.,1.);color=style.yzw/255.;}'
+  ].join('\n'));
+  shader(gl.FRAGMENT_SHADER,'precision mediump float;in vec3 color;out vec4 result;void main(){result=vec4(color,1.);}');
+  gl.linkProgram(program);
+  if(!gl.getProgramParameter(program,gl.LINK_STATUS))return;
+  gl.useProgram(program);
+  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+  for(let i=0;i<2;i++){
+    gl.enableVertexAttribArray(i);gl.vertexAttribPointer(i,4,gl.FLOAT,false,32,i*16);
+    gl.vertexAttribDivisor(i,1);
+  }
+  WebAssembly.instantiate(Uint8Array.from(atob(canvas.dataset.module),c=>c.charCodeAt(0)),{}).then(({instance})=>{
+    const guest=instance.exports;
+    let start,request;
+    function draw(time){
+      if(canvas.parentElement.hidden)return;
+      try{
+        const address=guest.frame((time-start)/1000,...pointer),count=guest.count();
+        if(count<0||count>16384)throw Error('Invalid frame');
+        gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(guest.memory.buffer,address,count*8),gl.DYNAMIC_DRAW);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP,0,4,count);
+        canvas.hidden=false;fallback.hidden=true;
+        request=requestAnimationFrame(draw);
+      }catch(e){fail()}
+    }
+    canvas.resume=()=>{cancelAnimationFrame(request);start=performance.now();request=requestAnimationFrame(draw)};
+    canvas.resume();
+  }).catch(fail);
+}
+back.onclick=()=>show(index-1);next.onclick=()=>show(index+1);full.onclick=fullscreen;
+document.addEventListener('pointermove',wake);
+document.addEventListener('pointerdown',wake);
+document.addEventListener('click',e=>{
+  if(e.target.closest('nav,canvas,video'))return;
+  show(index+(e.clientX<innerWidth*.25?-1:1));
+});
+document.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.altKey||e.metaKey)return;
+  switch(e.key){
+    case 'ArrowRight':case 'PageDown':case ' ':show(index+1);break;
+    case 'ArrowLeft':case 'PageUp':show(index-1);break;
+    case 'Home':show(0);break;
+    case 'End':show(slides.length-1);break;
+    case 'f':case 'F':fullscreen();break;
+    case 'k':case 'K':for(const v of slides[index].querySelectorAll('video'))v.paused?play(v):v.pause();break;
+    default:return;
+  }
+  e.preventDefault();
+});
+show((parseInt(location.hash.slice(1))||1)-1);
+</script></html>

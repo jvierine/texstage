@@ -96,9 +96,12 @@ pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
                 jobs,
                 results,
                 slots: vec![],
+                plots: HashMap::new(),
                 undo: vec![],
                 redo: vec![],
                 message: String::new(),
+                export: None,
+                exported: false,
                 last_poll: Instant::now(),
                 typing: None,
                 focus: false,
@@ -122,9 +125,12 @@ struct Editor {
     jobs: mpsc::Sender<Content>,
     results: mpsc::Receiver<(Content, Preview)>,
     slots: Vec<video::Slot>,
+    plots: HashMap<u64, Result<plot::Plot>>,
     undo: Vec<Deck>,
     redo: Vec<Deck>,
     message: String,
+    export: Option<std::thread::JoinHandle<Result<()>>>,
+    exported: bool,
     last_poll: Instant,
     typing: Option<Instant>,
     focus: bool,
@@ -145,6 +151,7 @@ impl Editor {
         self.cache.get(c)?.as_ref()?.as_ref().ok()
     }
     fn stop(&mut self) {
+        self.plots.clear();
         for v in &mut self.slots {
             v.stop()
         }
@@ -192,6 +199,7 @@ impl Editor {
     }
     fn remove(&mut self) {
         if let Some(id) = self.sel.take() {
+            self.plots.remove(&id);
             self.deck.slides[self.n].retain(|i| i.id != id);
             for v in &mut self.slots {
                 if v.item == Some(id) {
@@ -214,6 +222,7 @@ impl Editor {
                     self.redo.clear();
                 }
                 self.history = false;
+                self.exported = false;
                 self.saved = self.deck.clone();
                 self.message.clear();
             }
@@ -303,6 +312,20 @@ impl Editor {
                             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
                         }
                         ui.add_space(9.);
+                        if self.export.is_none()
+                            && button(ui, "Export HTML", false)
+                            && let Some(file) = rfd::FileDialog::new()
+                                .set_file_name("index.html")
+                                .add_filter("HTML", &["html"])
+                                .save_file()
+                        {
+                            let d = self.deck.clone();
+                            let dir = self.dir.clone();
+                            self.exported = false;
+                            self.export = Some(std::thread::spawn(move || {
+                                web::export(&dir, &d, &file, false)
+                            }));
+                        }
                         if button(ui, "Media", false)
                             && let Some(path) = rfd::FileDialog::new().pick_file()
                         {
@@ -425,6 +448,7 @@ impl Editor {
                 let title = match item.content {
                     Content::Latex(_) => "LaTeX",
                     Content::Video(_) => "Video",
+                    Content::Wasm(_) => "Interactive plot",
                     _ => "Image",
                 };
                 ui.horizontal(|ui| {
@@ -458,7 +482,7 @@ impl Editor {
                             self.typing = Some(Instant::now());
                         }
                     }
-                    Content::Image(path) | Content::Video(path) => {
+                    Content::Image(path) | Content::Video(path) | Content::Wasm(path) => {
                         ui.label(path.as_str());
                         if title == "Video" {
                             let playing =
@@ -601,7 +625,48 @@ impl Editor {
                 {
                     play.push(id)
                 }
-                paint(&p, rect, tid);
+                if let Content::Wasm(path) = &item.content {
+                    let plot = self
+                        .plots
+                        .entry(id)
+                        .or_insert_with(|| plot::Plot::load(&self.dir.join(path)));
+                    let pointer = ui
+                        .input(|i| i.pointer.hover_pos())
+                        .filter(|pt| self.present && rect.contains(*pt))
+                        .unwrap_or(rect.center());
+                    let uv = (pointer - rect.min) / rect.size();
+                    let pressed = self.present && ui.input(|i| i.pointer.primary_down());
+                    let layer = p.with_clip_rect(rect.intersect(r));
+                    match plot.as_mut() {
+                        Ok(m) => {
+                            match m.lines(m.start.elapsed().as_secs_f32(), uv.x, uv.y, pressed) {
+                                Ok(lines) => {
+                                    for [x, y, u, v, w, r, g, b] in lines {
+                                        let scale = rect.width() / 960.;
+                                        layer.line_segment(
+                                            [
+                                                rect.min + vec2(x, y) * scale,
+                                                rect.min + vec2(u, v) * scale,
+                                            ],
+                                            Stroke::new(
+                                                w * scale,
+                                                Color32::from_rgb(r as _, g as _, b as _),
+                                            ),
+                                        );
+                                    }
+                                    ui.ctx().request_repaint();
+                                }
+                                Err(e) => {
+                                    self.message = e.to_string();
+                                    *plot = Err(e);
+                                }
+                            }
+                        }
+                        Err(_) => paint(&p, rect, tid),
+                    }
+                } else {
+                    paint(&p, rect, tid);
+                }
             } else if !self.present {
                 let msg = match preview {
                     Some(Err(e)) => e.as_str(),
@@ -679,6 +744,13 @@ impl eframe::App for Editor {
             .is_some_and(|t| t.elapsed() > Duration::from_millis(380))
         {
             self.typing = None;
+        }
+        if self.export.as_ref().is_some_and(|h| h.is_finished()) {
+            match self.export.take().unwrap().join() {
+                Ok(Ok(())) => self.exported = true,
+                Ok(Err(e)) => self.message = e.to_string(),
+                Err(_) => self.message = "Export interrupted".into(),
+            }
         }
         self.poll();
         self.prepare();
@@ -779,7 +851,11 @@ impl eframe::App for Editor {
                                 }
                                 ui.colored_label(Color32::DARK_RED, &self.message);
                             } else {
-                                ui.label(label(if self.saved == self.deck {
+                                ui.label(label(if self.export.is_some() {
+                                    "Exporting HTML…"
+                                } else if self.exported {
+                                    "HTML exported"
+                                } else if self.saved == self.deck {
                                     "Saved"
                                 } else {
                                     "Editing"
@@ -799,7 +875,8 @@ impl eframe::App for Editor {
         {
             self.save()
         }
-        if self.conflict && ctx.input(|i| i.viewport().close_requested()) {
+        if (self.conflict || self.export.is_some()) && ctx.input(|i| i.viewport().close_requested())
+        {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
         if self.slots.iter().any(|s| s.item.is_some() && !s.paused) {

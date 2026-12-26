@@ -1,5 +1,7 @@
 mod editor;
+mod plot;
 mod video;
+mod web;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use image::RgbaImage;
@@ -55,6 +57,11 @@ enum Action {
     Render {
         output: PathBuf,
     },
+    Html {
+        output: PathBuf,
+        #[arg(long)]
+        separate_videos: bool,
+    },
     Present,
 }
 #[derive(clap::Args, Default)]
@@ -85,6 +92,7 @@ enum Content {
     Latex(String),
     Image(String),
     Video(String),
+    Wasm(String),
 }
 impl Item {
     fn place(&mut self, p: Placement) {
@@ -121,7 +129,7 @@ impl Deck {
         );
         let mut copy = self.clone();
         for item in copy.slides.iter_mut().flatten() {
-            if let Content::Video(s) | Content::Image(s) = &item.content {
+            if let Content::Video(s) | Content::Image(s) | Content::Wasm(s) = &item.content {
                 item.content = import(to, &from.join(s))?;
             }
         }
@@ -173,7 +181,10 @@ fn import(dir: &Path, file: &Path) -> Result<Content> {
     let file = file.canonicalize()?;
     ensure!(file.is_file(), "Expected a media file");
     let still = image::image_dimensions(&file).is_ok();
-    if !still {
+    let wasm = file.extension().is_some_and(|e| e == "wasm");
+    if wasm {
+        plot::Plot::load(&file)?.poster()?;
+    } else if !still {
         let probe = Command::new("ffprobe")
             .args([
                 "-v",
@@ -214,7 +225,9 @@ fn import(dir: &Path, file: &Path) -> Result<Content> {
         target = format!("{n}-{name}");
     }
     let path = format!("assets/{target}");
-    Ok(if still {
+    Ok(if wasm {
+        Content::Wasm(path)
+    } else if still {
         Content::Image(path)
     } else {
         Content::Video(path)
@@ -279,6 +292,7 @@ fn typeset(source: &str) -> Result<RgbaImage> {
 }
 fn raster(dir: &Path, c: &Content) -> Result<RgbaImage> {
     match c {
+        Content::Wasm(s) => plot::Plot::load(&dir.join(s))?.poster(),
         Content::Latex(s) => typeset(s),
         Content::Image(s) => Ok(image::open(dir.join(s))?.into_rgba8()),
         Content::Video(s) => {
@@ -339,6 +353,10 @@ fn main() -> Result<()> {
     ensure!(n < d.slides.len(), "Slide not found");
     let id = match action {
         None | Some(Action::Present) => return editor::open(dir, d, n, action.is_some()),
+        Some(Action::Html {
+            output,
+            separate_videos,
+        }) => return web::export(&dir, &d, &output, separate_videos),
         Some(Action::Show) => {
             println!("{}", serde_json::to_string_pretty(&d)?);
             return Ok(());

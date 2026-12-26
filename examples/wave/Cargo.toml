@@ -1,0 +1,15 @@
+[package]
+name = "wave"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+rustplotlib = {git="https://github.com/jvierine/rustplotlib", rev="47483d119344b7f19a105cb88131e8051d94c780", default-features=false}
+
+[profile.release]
+opt-level=3
+lto=true
+strip=true
