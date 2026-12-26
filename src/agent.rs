@@ -127,7 +127,7 @@ fn call(root: &Path, method: &str, args: &Value) -> Result<String> {
             }
             merge(&scoped, &p, &snapshot)?;
             write_json(root, &format!("reply-{}", p.id), &p)?;
-            Ok("Sent for human review.".into())
+            Ok("Delivered to TeXStage.".into())
         }
         _ => bail!("Unknown tool"),
     }
@@ -203,14 +203,61 @@ fn message(dir: &Path, id: u64) -> String {
     format!(
         r#"TeXStage edit request {id}. Read my instructions and slide JSON by running: texstage {quoted} read-request {id}
 If it fails, stop. Return the result by piping JSON on stdin to: texstage {quoted} propose
-JSON shape: {{"id":{id},"summary":"short explanation","slides":[[...items...]]}}. Omit slides for a text answer. Return all slides in the supplied scope, preserving other items and IDs. Use id 0 for new items. Never change files directly. The user reviews the proposal in TeXStage."#
+JSON shape: {{"id":{id},"summary":"short explanation","slides":[[...items...]]}}. Omit slides for a text answer. Return all slides in the supplied scope, preserving other items and IDs. Use id 0 for new items. Never change files directly. TeXStage applies valid edits automatically unless review is enabled."#
     )
+}
+struct Pending {
+    prompt: String,
+    whole: bool,
+    n: usize,
+    selection: Option<u64>,
+    anchors: Vec<u64>,
+    slide_count: usize,
+    chat: Option<codex::Thread>,
+}
+impl Pending {
+    fn resolve(&self, d: &Deck) -> Result<usize> {
+        if self.whole {
+            return Ok(self.n.min(d.slides.len() - 1));
+        }
+        if self.anchors.is_empty() {
+            ensure!(
+                self.slide_count == d.slides.len(),
+                "Slide order changed. Check the target."
+            );
+            return Ok(self.n);
+        }
+        let mut matches = d
+            .slides
+            .iter()
+            .enumerate()
+            .filter(|(_, slide)| slide.iter().any(|i| self.anchors.contains(&i.id)));
+        let (n, items) = matches
+            .next()
+            .context("Original slide removed. Check the target.")?;
+        ensure!(
+            matches.next().is_none(),
+            "Slide was split. Check the target."
+        );
+        ensure!(
+            self.selection
+                .is_none_or(|id| items.iter().any(|i| i.id == id)),
+            "Selected item removed. Check the target."
+        );
+        Ok(n)
+    }
 }
 pub struct Panel {
     pub open: bool,
     root: tempfile::TempDir,
     prompt: String,
     whole: bool,
+    backlog: std::collections::VecDeque<Pending>,
+    paused: bool,
+    review: bool,
+    result: String,
+    focus: bool,
+    prompt_id: u64,
     chats: Vec<codex::Thread>,
     selected: Option<codex::Thread>,
     lookup: Option<std::thread::JoinHandle<Result<Vec<codex::Thread>>>>,
@@ -235,6 +282,12 @@ impl Panel {
             root,
             prompt: String::new(),
             whole: false,
+            backlog: Default::default(),
+            paused: false,
+            review: false,
+            result: String::new(),
+            focus: true,
+            prompt_id: 0,
             chats: vec![],
             selected: None,
             lookup: None,
@@ -266,24 +319,68 @@ impl Panel {
         self.notice.clear();
     }
     fn send(&mut self, deck: &Deck, n: usize, selection: Option<u64>) -> Result<()> {
+        let chat = if self.attached() {
+            None
+        } else {
+            Some(
+                self.selected
+                    .clone()
+                    .context("Choose an existing Codex chat first.")?,
+            )
+        };
+        let job = Pending {
+            prompt: self.prompt.trim().to_owned(),
+            whole: self.whole,
+            n,
+            selection,
+            anchors: deck.slides[n].iter().map(|i| i.id).collect(),
+            slide_count: deck.slides.len(),
+            chat,
+        };
+        ensure!(!job.prompt.is_empty(), "Enter a prompt");
+        self.backlog.push_back(job);
+        self.prompt.clear();
+        self.prompt_id += 1;
+        self.focus = true;
+        self.start_next(deck);
+        Ok(())
+    }
+    fn start_next(&mut self, d: &Deck) {
+        if self.task.is_some() || self.paused {
+            return;
+        }
+        if let Some(job) = self.backlog.pop_front()
+            && let Err(e) = self.dispatch(d, &job)
+        {
+            self.backlog.push_front(job);
+            self.paused = true;
+            self.notice = e.to_string();
+        }
+    }
+    fn dispatch(&mut self, deck: &Deck, job: &Pending) -> Result<()> {
+        let n = job.resolve(deck)?;
         let dir = self.root.path();
         self.serial += 1;
         let req = Request {
             id: self.serial,
-            prompt: self.prompt.clone(),
-            whole_deck: self.whole,
+            prompt: job.prompt.clone(),
+            whole_deck: job.whole,
             slide: n + 1,
-            selection,
-            slides: if self.whole {
+            selection: job.selection,
+            slides: if job.whole {
                 deck.slides.clone()
             } else {
                 vec![deck.slides[n].clone()]
             },
         };
+        ensure!(
+            job.chat.is_none() == self.attached(),
+            "Agent connection changed. Reconnect or remove the queued prompt."
+        );
         write_json(dir, "request", &req)?;
-        if self.attached() {
+        if job.chat.is_none() {
             self.status = "Sent to MCP".into();
-        } else if let Some(thread) = &self.selected {
+        } else if let Some(thread) = &job.chat {
             let text = message(dir, req.id);
             match codex::queue(&thread.id, &text) {
                 Ok(child) => {
@@ -402,15 +499,94 @@ impl Panel {
             self.refresh();
         }
     }
+    fn accept(&mut self, deck: &Deck) -> Result<Option<Deck>> {
+        let req = self.task.as_ref().context("No active request")?;
+        let reply = self.reply.as_ref().context("No response")?;
+        let next = merge(req, reply, deck)?;
+        let changed = next != *deck;
+        self.result = if changed {
+            format!("Applied · {}", reply.summary)
+        } else {
+            reply.summary.clone()
+        };
+        self.reset();
+        Ok(changed.then_some(next))
+    }
+    // Dispatch only against a committed version. Apply at most one replacement per save.
+    pub fn advance(&mut self, d: &Deck, ready: bool) -> Option<Deck> {
+        self.poll();
+        if !ready {
+            return None;
+        }
+        self.start_next(d);
+        let reply = self.reply.as_ref()?;
+        if self.review && reply.slides.is_some() {
+            return None;
+        }
+        match self.accept(d) {
+            Ok(next) => next,
+            Err(e) => {
+                self.notice = e.to_string();
+                self.open = true;
+                None
+            }
+        }
+    }
+    pub fn prompt_has_focus(&self, ctx: &eg::Context) -> bool {
+        self.open && self.prompt.is_empty() && ctx.memory(|m| m.has_focus(self.field_id()))
+    }
+    pub fn clear_result(&mut self) {
+        self.result.clear();
+    }
+    fn field_id(&self) -> eg::Id {
+        eg::Id::new(("agent_prompt", self.prompt_id))
+    }
+    fn composer(&mut self, ui: &mut eg::Ui, d: &Deck, n: usize, sel: Option<u64>) {
+        let id = self.field_id();
+        // Consume the shortcut before the multiline editor can turn it into a newline.
+        let submit = ui.memory(|m| m.has_focus(id))
+            && ui.input_mut(|i| {
+                i.consume_key(eg::Modifiers::CTRL, eg::Key::Enter)
+                    || i.consume_key(eg::Modifiers::COMMAND, eg::Key::Enter)
+            });
+        let busy = self.task.is_some() || !self.backlog.is_empty();
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                eg::TextEdit::multiline(&mut self.prompt)
+                    .id(id)
+                    .desired_rows(2)
+                    .desired_width((ui.available_width() - 114.).max(100.))
+                    .hint_text("Describe a change…    Ctrl+Enter to send"),
+            );
+            if self.focus {
+                edit.request_focus();
+                self.focus = false;
+            }
+            let enabled = !self.prompt.trim().is_empty();
+            let clicked = ui
+                .add_enabled(
+                    enabled,
+                    eg::Button::new(if busy { "Queue" } else { "Send" }),
+                )
+                .clicked();
+            if enabled && (clicked || submit) {
+                if let Err(e) = self.send(d, n, sel) {
+                    self.notice = e.to_string();
+                }
+                ui.memory_mut(|m| m.request_focus(self.field_id()));
+            }
+        });
+    }
     pub fn show(
         &mut self,
         ctx: &eg::Context,
         d: &Deck,
         n: usize,
         sel: Option<u64>,
+        ready: bool,
     ) -> Option<Deck> {
-        self.poll();
         if !self.open {
+            self.focus = true;
             return None;
         }
         if !self.loaded && !self.attached() {
@@ -422,60 +598,63 @@ impl Panel {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.strong("Agent");
-                    if let Some(task) = &self.task {
-                        ui.label(if task.whole_deck {
-                            "Whole deck".into()
-                        } else {
-                            format!("Slide {}", task.slide)
-                        });
-                        let read = self.root.path().join(format!("read-{}", task.id)).exists();
-                        if let Some(thread) = &self.selected
-                            && self.status != "Sent to MCP"
-                        {
-                            ui.label(thread.label());
+                    ui.selectable_value(&mut self.whole, false, format!("Slide {}", n + 1));
+                    ui.selectable_value(&mut self.whole, true, "Whole deck");
+                    if self.attached() {
+                        ui.label("MCP connected");
+                    } else {
+                        self.choose_chat(ui);
+                    }
+                    ui.checkbox(&mut self.review, "Review first");
+                    if ui.button("Copy MCP command").clicked() {
+                        ctx.copy_text(format!("texstage {} mcp", self.root.path().display()));
+                        self.notice =
+                            "Copied. Connect as a stdio server and call get_request.".into();
+                    }
+                    if ui.button("×").clicked() {
+                        self.open = false;
+                    }
+                });
+                self.composer(ui, d, n, sel);
+                if let Some(task) = &self.task {
+                    let read = self.root.path().join(format!("read-{}", task.id)).exists();
+                    let scope = if task.whole_deck {
+                        "Deck".into()
+                    } else {
+                        format!("Slide {}", task.slide)
+                    };
+                    let state = if self.reply.is_some() {
+                        "Received"
+                    } else if read {
+                        "Read"
+                    } else {
+                        &self.status
+                    };
+                    let text = format!("{}   ·   {}   ·   {}", state, scope, task.prompt);
+                    let mut cancel = false;
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [(ui.available_width() - 210.).max(80.), 20.],
+                            eg::Label::new(text).truncate(),
+                        )
+                        .on_hover_text(&task.prompt);
+                        if self.reply.is_none() && ui.button("Copy request").clicked() {
+                            ctx.copy_text(message(self.root.path(), task.id));
                         }
-                        if self.reply.is_none() {
-                            ui.label(if read { "Read" } else { &self.status });
-                            if ui
-                                .button("Copy request")
-                                .on_hover_text("Paste in Codex if it has not picked up the queue")
-                                .clicked()
-                            {
-                                ctx.copy_text(message(self.root.path(), task.id));
-                            }
-                        } else {
-                            ui.label("Proposal ready");
-                        }
-                        if ui
+                        cancel = ui
                             .button(if self.reply.is_some() {
                                 "Discard"
                             } else {
                                 "Cancel"
                             })
-                            .clicked()
-                        {
-                            self.reset();
-                        }
-                    } else {
-                        ui.selectable_value(&mut self.whole, false, format!("Slide {}", n + 1));
-                        ui.selectable_value(&mut self.whole, true, "Whole deck");
-                        if self.attached() {
-                            ui.label("MCP connected");
-                        } else {
-                            self.choose_chat(ui);
-                        }
-                        if ui.button("Copy MCP command").clicked() {
-                            ctx.copy_text(format!("texstage {} mcp", self.root.path().display()));
-                            self.notice =
-                                "Copied. Connect as a stdio server and call get_request.".into();
-                        }
+                            .clicked();
+                    });
+                    if cancel {
+                        self.reset();
                     }
-                    if ui.button("×").clicked() {
-                        self.open = false
-                    }
-                });
-                if let (Some(req), Some(reply)) = (&self.task, &self.reply) {
-                    eg::ScrollArea::vertical().max_height(96.).show(ui, |ui| {
+                }
+                if let Some(reply) = &self.reply {
+                    eg::ScrollArea::vertical().max_height(90.).show(ui, |ui| {
                         ui.label(&reply.summary);
                         if let Some(slides) = &reply.slides {
                             ui.collapsing("Review proposed slides", |ui| {
@@ -485,39 +664,57 @@ impl Panel {
                             });
                         }
                     });
-                    if reply.slides.is_some() {
-                        match merge(req, reply, d) {
-                            Ok(next) => {
-                                if ui.button("Apply changes").clicked() {
-                                    apply = Some(next);
-                                    self.prompt.clear();
-                                    self.reset();
-                                }
-                            }
-                            Err(e) => {
-                                ui.label(e.to_string());
-                            }
+                    if self.review
+                        && ui
+                            .add_enabled(ready, eg::Button::new("Apply changes"))
+                            .clicked()
+                    {
+                        match self.accept(d) {
+                            Ok(next) => apply = next,
+                            Err(e) => self.notice = e.to_string(),
                         }
                     }
-                } else if self.task.is_none() {
+                }
+                if !self.backlog.is_empty() {
+                    eg::CollapsingHeader::new(format!("{} queued", self.backlog.len()))
+                        .id_salt("waiting_prompts")
+                        .show(ui, |ui| {
+                            let mut remove = None;
+                            eg::ScrollArea::vertical()
+                                .id_salt("queue")
+                                .max_height(100.)
+                                .show(ui, |ui| {
+                                    for (idx, job) in self.backlog.iter().enumerate() {
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("Remove").clicked() {
+                                                remove = Some(idx);
+                                            }
+                                            let scope = if job.whole {
+                                                "Deck".into()
+                                            } else {
+                                                format!("Slide {}", job.n + 1)
+                                            };
+                                            ui.label(format!("{}   ·   {}", scope, job.prompt));
+                                        });
+                                    }
+                                });
+                            if let Some(i) = remove {
+                                self.backlog.remove(i);
+                                self.paused = false;
+                                self.notice.clear();
+                            }
+                        });
+                    if self.paused && ui.button("Retry queue").clicked() {
+                        self.paused = false;
+                    }
+                }
+                if !self.result.is_empty() {
                     ui.horizontal(|ui| {
-                        let edit = ui.add(
-                            eg::TextEdit::multiline(&mut self.prompt)
-                                .desired_rows(2)
-                                .desired_width((ui.available_width() - 100.).max(100.))
-                                .hint_text("Describe the changes you want…"),
-                        );
-                        let submit = edit.has_focus()
-                            && ui.input(|i| i.modifiers.command && i.key_pressed(eg::Key::Enter));
-                        if (ui
-                            .add_enabled(!self.prompt.trim().is_empty(), eg::Button::new("Send"))
-                            .clicked()
-                            || submit)
-                            && !self.prompt.trim().is_empty()
-                            && let Err(e) = self.send(d, n, sel)
-                        {
-                            self.notice = e.to_string()
+                        if ui.small_button("×").clicked() {
+                            self.result.clear();
                         }
+                        ui.add(eg::Label::new(&self.result).truncate())
+                            .on_hover_text(&self.result);
                     });
                 }
                 if !self.notice.is_empty() {
@@ -536,15 +733,114 @@ impl Drop for Panel {
 mod tests {
     use super::*;
     #[test]
+    fn ctrl_enter_enqueues_then_runs_on_latest_deck() -> Result<()> {
+        let mut panel = Panel::new()?;
+        let lock = fs::File::open(panel.root.path().join("session"))?;
+        lock.lock()?;
+        let mut deck = Deck::blank();
+        deck.add(0, Content::Latex("before".into()), Placement::default());
+        let ctx = eg::Context::default();
+        let mut tick = |events| {
+            let input = eg::RawInput {
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                eg::CentralPanel::default().show(ctx, |ui| panel.composer(ui, &deck, 0, Some(1)));
+            });
+        };
+        tick(vec![]);
+        for line in ["first", "second"] {
+            tick(vec![eg::Event::Text(line.into())]);
+            for pressed in [true, false] {
+                tick(vec![eg::Event::Key {
+                    key: eg::Key::Enter,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: eg::Modifiers::CTRL,
+                }]);
+            }
+        }
+        assert!(panel.prompt.is_empty());
+        assert_eq!(panel.task.as_ref().unwrap().prompt, "first");
+        assert_eq!(panel.backlog.len(), 1);
+        let root = panel.root.path().to_owned();
+        let mut items = deck.slides.clone();
+        items[0][0].x = 100.;
+        call(
+            &root,
+            "propose",
+            &json!({"id":1,"summary":"moved","slides":items}),
+        )?;
+        assert!(panel.advance(&deck, false).is_none());
+        let first = panel.advance(&deck, true).unwrap();
+        assert_eq!(first.slides, items);
+        assert!(panel.advance(&first, true).is_none());
+        let req = panel.task.as_ref().unwrap();
+        assert_eq!(req.prompt, "second");
+        assert_eq!(req.slides, items);
+        assert_eq!(req.selection, Some(1));
+        items[0][0].x = 200.;
+        call(
+            &root,
+            "propose",
+            &json!({"id":2,"summary":"again","slides":items}),
+        )?;
+        let second = panel.advance(&first, true).unwrap();
+        assert_eq!(second.slides[0][0].x, 200.);
+        assert_eq!(first.slides[0][0].x, 100.);
+        Ok(())
+    }
+    #[test]
+    fn review_conflict_and_text_answer() -> Result<()> {
+        let mut panel = Panel::new()?;
+        let lock = fs::File::open(panel.root.path().join("session"))?;
+        lock.lock()?;
+        let mut d = Deck::blank();
+        d.add(0, Content::Latex("start".into()), Placement::default());
+        panel.prompt = "move".into();
+        panel.send(&d, 0, None)?;
+        let mut replacement = d.slides.clone();
+        replacement[0][0].x = 80.;
+        call(
+            panel.root.path(),
+            "propose",
+            &json!({"id":1,"summary":"moved","slides":replacement}),
+        )?;
+        panel.review = true;
+        assert!(panel.advance(&d, true).is_none());
+        assert!(panel.reply.is_some());
+        panel.review = false;
+        d.slides[0][0].x = 555.;
+        assert!(panel.advance(&d, true).is_none());
+        assert!(panel.notice.contains("Slide changed"));
+        panel.reset();
+        panel.prompt = "question".into();
+        panel.send(&d, 0, None)?;
+        call(
+            panel.root.path(),
+            "propose",
+            &json!({"id":2,"summary":"answer"}),
+        )?;
+        assert!(panel.advance(&d, true).is_none());
+        assert_eq!(panel.result, "answer");
+        assert!(panel.task.is_none());
+        Ok(())
+    }
+    #[test]
     fn stale_queue_message_cannot_read_newer_request() -> Result<()> {
         let mut panel = Panel::new()?;
         let deck = Deck::blank();
+        panel.prompt = "First".into();
         assert!(panel.send(&deck, 0, None).is_err());
         let lock = fs::File::open(panel.root.path().join("session"))?;
         lock.lock()?;
         panel.send(&deck, 0, None)?;
         let old = panel.serial;
         panel.reset();
+        panel.prompt = "Second".into();
         panel.send(&deck, 0, None)?;
         assert!(call(panel.root.path(), "get_request", &json!({"id":old})).is_err());
         assert!(

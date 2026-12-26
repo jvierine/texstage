@@ -34,12 +34,14 @@ Pink guides appear when moving and resizing. They align objects to the canvas ed
 
 ## Ask an agent
 
-Open **Agent**, choose the current slide or the whole deck, type a request and click **Send**. The request includes the selected object ID, scoped slide JSON and prompt. It includes text, LaTeX and media paths but excludes the media bytes. Only send material you intend to share with the chosen agent.
+Open **Agent**, choose the current slide or the whole deck, type a request and press **Ctrl+Enter** or click **Send**. Enter alone adds a new line. The request includes the selected object ID, scoped slide JSON and prompt. It includes text, LaTeX and media paths but excludes the media bytes. Only send material you intend to share with the chosen agent.
 
 - Choose your existing conversation from the recent Codex chats. **Refresh** updates the list. A matching `CODEX_THREAD_ID` preselects the conversation when launching from Codex. The list is local history and can include closed chats.
 - Send uses `codex queue --thread` to deliver a short handoff. It never creates or resumes a separate model session. Codex needs the TeXStage binary on PATH and access to the editor's local temporary directory. Keep the editor open. **Queued** means the CLI accepted the handoff. **Read** appears when the agent retrieves the request, and **Proposal ready** means the editor has the reply. If the queue is idle, **Copy request** lets you paste the same handoff into your running chat. Cancel invalidates the handoff locally. It cannot retract a queued message.
 - For a separate MCP client, use **Copy MCP command**. Configure the copied executable and arguments as a stdio MCP server in your agent for this editor session. Ask the agent to call `get_request` with `wait_seconds` up to 25 and repeat when idle. Sending queues a request. The agent has to read it. Use `propose` to return a summary and optionally the complete replacement slides for the scope. Use ID 0 for new objects. Existing media must come from the supplied scope.
-- Review the proposed slide JSON before applying it, especially raw TeX. Apply makes one undoable change. A conflicting edit prevents an older proposal from overwriting your work. Discard leaves the deck untouched.
+- Keep typing while a request runs. TeXStage queues prompts in submission order, retaining their slide, selection and destination. The next request reads the latest slide after the previous one completes. Expand the queue to remove a waiting prompt. Keep the editor open until the queue finishes.
+- Valid edits apply automatically, including when the agent panel is collapsed. Presentation mode defers edits. If the target changed while the agent was working, TeXStage leaves your changes intact. Discard the conflicting response and resubmit if needed. Enable **Review first** to approve proposals before applying them.
+- Each accepted edit is a single undo step. **Ctrl+Z** undoes and **Ctrl+Shift+Z** redoes from the canvas or an empty prompt. When typing a draft, use the **Undo** and **Redo** buttons in the status bar to change the deck independently of the text field.
 
 ## Headless workflow
 

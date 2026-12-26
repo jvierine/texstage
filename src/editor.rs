@@ -219,6 +219,44 @@ impl Editor {
             }
         }
     }
+    fn restore(&mut self, redo: bool) {
+        if self.conflict {
+            return;
+        }
+        self.save();
+        if self.conflict {
+            return;
+        }
+        let change = if redo {
+            self.redo.pop()
+        } else {
+            self.undo.pop()
+        };
+        if let Some(deck) = change {
+            let previous = std::mem::replace(&mut self.deck, deck);
+            if redo {
+                self.undo.push(previous);
+            } else {
+                self.redo.push(previous);
+            }
+            self.history = true;
+            self.go(self.n);
+            self.save();
+            self.agent.clear_result();
+        }
+    }
+    fn agent_ready(&self, ctx: &eg::Context) -> bool {
+        !self.conflict
+            && self.deck == self.saved
+            && self.typing.is_none()
+            && self.drag.is_none()
+            && !ctx.input(|i| i.pointer.any_down())
+    }
+    fn apply_agent(&mut self, deck: Deck) {
+        self.deck = deck;
+        self.go(self.n);
+        self.save();
+    }
     fn save(&mut self) {
         if self.conflict || self.deck == self.saved {
             return;
@@ -1137,6 +1175,16 @@ impl eframe::App for Editor {
             }
         }
         self.poll();
+        if !self.present {
+            let can_undo = !ctx.wants_keyboard_input() || self.agent.prompt_has_focus(ctx);
+            if can_undo && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z)) {
+                let redo = ctx.input(|i| i.modifiers.shift);
+                ctx.input_mut(|i| i.consume_key(eg::Modifiers::COMMAND, Key::Z));
+                self.restore(redo);
+            } else if let Some(next) = self.agent.advance(&self.deck, self.agent_ready(ctx)) {
+                self.apply_agent(next);
+            }
+        }
         self.prepare();
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.present {
@@ -1194,24 +1242,6 @@ impl eframe::App for Editor {
                 if ctx.input(|i| i.key_pressed(Key::Delete)) {
                     self.remove()
                 }
-                if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Z)) {
-                    let redo = ctx.input(|i| i.modifiers.shift);
-                    let d = if redo {
-                        self.redo.pop()
-                    } else {
-                        self.undo.pop()
-                    };
-                    if let Some(d) = d {
-                        if redo {
-                            self.undo.push(self.deck.clone())
-                        } else {
-                            self.redo.push(self.deck.clone())
-                        }
-                        self.deck = d;
-                        self.history = true;
-                        self.go(self.n);
-                    }
-                }
             }
         }
         if !self.present {
@@ -1225,6 +1255,26 @@ impl eframe::App for Editor {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal_centered(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.conflict && !self.undo.is_empty(),
+                                Button::new("Undo").frame(false),
+                            )
+                            .on_hover_text("Ctrl+Z")
+                            .clicked()
+                        {
+                            self.restore(false);
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.conflict && !self.redo.is_empty(),
+                                Button::new("Redo").frame(false),
+                            )
+                            .on_hover_text("Ctrl+Shift+Z")
+                            .clicked()
+                        {
+                            self.restore(true);
+                        }
                         ui.label(label(&format!(
                             "Slide {} of {}      /      1920 × 1080",
                             self.n + 1,
@@ -1275,9 +1325,11 @@ impl eframe::App for Editor {
                         });
                     });
                 });
-            if let Some(next) = self.agent.show(ctx, &self.deck, self.n, self.sel) {
-                self.deck = next;
-                self.go(self.n);
+            if let Some(next) =
+                self.agent
+                    .show(ctx, &self.deck, self.n, self.sel, self.agent_ready(ctx))
+            {
+                self.apply_agent(next);
             }
             self.rail(ctx);
             self.panel(ctx, frame);
