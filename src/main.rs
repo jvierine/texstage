@@ -1,3 +1,5 @@
+mod agent;
+mod guides;
 mod text;
 use text::{Style as BoxStyle, TextBox};
 mod editor;
@@ -30,6 +32,7 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Action {
+    Mcp,
     New,
     Demo,
     Show,
@@ -55,6 +58,8 @@ enum Action {
     },
     Import {
         file: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
         #[command(flatten)]
         position: Placement,
     },
@@ -107,6 +112,7 @@ struct Item {
 enum Content {
     Text(TextBox),
     Latex(String),
+    Pdf { path: String, page: u32, pages: u32 },
     Image(String),
     Video(String),
     Wasm(String),
@@ -147,8 +153,10 @@ impl Deck {
         );
         let mut copy = self.clone();
         for item in copy.slides.iter_mut().flatten() {
-            if let Content::Video(s) | Content::Image(s) | Content::Wasm(s) = &item.content {
-                item.content = import(to, &from.join(s))?;
+            if let Content::Pdf { path, page, .. } = &item.content {
+                item.content = import(to, &from.join(path), *page)?;
+            } else if let Content::Video(s) | Content::Image(s) | Content::Wasm(s) = &item.content {
+                item.content = import(to, &from.join(s), 1)?;
             }
         }
         copy.save(to, None)
@@ -195,14 +203,38 @@ impl Deck {
         Ok(())
     }
 }
-fn import(dir: &Path, file: &Path) -> Result<Content> {
+fn import(dir: &Path, file: &Path, page: u32) -> Result<Content> {
     let file = file.canonicalize()?;
     ensure!(file.is_file(), "Expected a media file");
-    let still = image::image_dimensions(&file).is_ok();
+    let ext = file
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let pages = if ext == "pdf" {
+        let out = Command::new("pdfinfo")
+            .env("LC_ALL", "C")
+            .arg(&file)
+            .output()
+            .context("Install Poppler for PDF placement")?;
+        let n = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|s| s.strip_prefix("Pages:")?.trim().parse::<u32>().ok())
+            .context("Cannot read PDF. Check whether it is encrypted.")?;
+        ensure!(
+            (1..=n).contains(&page),
+            "Choose a PDF page between 1 and {n}"
+        );
+        Some(n)
+    } else {
+        ensure!(page == 1, "Page selection is for PDFs");
+        None
+    };
+    let still = ext == "svg" || image::image_dimensions(&file).is_ok();
     let wasm = file.extension().is_some_and(|e| e == "wasm");
     if wasm {
         plot::Plot::load(&file)?.poster()?;
-    } else if !still {
+    } else if !still && pages.is_none() {
         let probe = Command::new("ffprobe")
             .args([
                 "-v",
@@ -218,7 +250,7 @@ fn import(dir: &Path, file: &Path) -> Result<Content> {
             .output()?;
         ensure!(
             probe.status.success() && !probe.stdout.is_empty(),
-            "No video stream"
+            "Unsupported image or video format"
         );
     }
     let assets = dir.join("assets");
@@ -243,7 +275,9 @@ fn import(dir: &Path, file: &Path) -> Result<Content> {
         target = format!("{n}-{name}");
     }
     let path = format!("assets/{target}");
-    Ok(if wasm {
+    Ok(if let Some(pages) = pages {
+        Content::Pdf { path, page, pages }
+    } else if wasm {
         Content::Wasm(path)
     } else if still {
         Content::Image(path)
@@ -313,6 +347,35 @@ fn raster(dir: &Path, c: &Content) -> Result<RgbaImage> {
         Content::Wasm(s) => plot::Plot::load(&dir.join(s))?.poster(),
         Content::Text(_) => unreachable!("resolve text width with render_content"),
         Content::Latex(s) => typeset(s),
+        Content::Pdf { path, page, .. } => {
+            let page = page.to_string();
+            let out = Command::new("pdftocairo")
+                .args([
+                    "-png",
+                    "-transp",
+                    "-singlefile",
+                    "-scale-to",
+                    "3200",
+                    "-f",
+                    &page,
+                    "-l",
+                    &page,
+                ])
+                .arg(dir.join(path).canonicalize()?)
+                .arg("-")
+                .output()?;
+            ensure!(out.status.success(), "Unable to render PDF page {page}");
+            Ok(image::load_from_memory(&out.stdout)?.into_rgba8())
+        }
+        Content::Image(s) if s.to_ascii_lowercase().ends_with(".svg") => {
+            let out = Command::new("rsvg-convert")
+                .args(["-a", "-w", "3200", "-h", "3200"])
+                .arg(dir.join(s).canonicalize()?)
+                .output()
+                .context("Install librsvg for SVG placement")?;
+            ensure!(out.status.success(), "Unable to render SVG");
+            Ok(image::load_from_memory(&out.stdout)?.into_rgba8())
+        }
         Content::Image(s) => Ok(image::open(dir.join(s))?.into_rgba8()),
         Content::Video(s) => {
             let out = Command::new("ffmpeg")
@@ -356,6 +419,9 @@ fn main() -> Result<()> {
         slide,
         action,
     } = Args::parse();
+    if matches!(action, Some(Action::Mcp)) {
+        return agent::serve(&dir);
+    }
     let n = slide.checked_sub(1).context("Slide numbers start at 1")?;
     if matches!(action, Some(Action::New | Action::Demo))
         || action.is_none() && !dir.join("deck.json").try_exists()?
@@ -403,7 +469,11 @@ fn main() -> Result<()> {
             d.add(n, Content::Text(t), position)
         }
         Some(Action::Latex { source, position }) => d.add(n, Content::Latex(source), position),
-        Some(Action::Import { file, position }) => d.add(n, import(&dir, &file)?, position),
+        Some(Action::Import {
+            file,
+            position,
+            page,
+        }) => d.add(n, import(&dir, &file, page)?, position),
         Some(a @ (Action::Move { id, .. } | Action::Delete { id } | Action::Edit { id, .. })) => {
             let items = &mut d.slides[n];
             let idx = items
@@ -479,7 +549,7 @@ mod tests {
         let mut d = Deck::blank();
         for v in [40, 180] {
             RgbaImage::from_pixel(4, 4, image::Rgba([v, v, v, 255])).save(&file)?;
-            let c = import(tmp.path(), &file)?;
+            let c = import(tmp.path(), &file, 1)?;
             d.add(0, c, Placement::default());
         }
         let second = tmp.path().join("copy");

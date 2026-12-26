@@ -6,7 +6,7 @@ A native Linux slide editor for scientific talks. Typeset LaTeX and TikZ, place 
 
 ## Run
 
-Build with stable Rust, a C compiler, pkg-config, GTK 3, EGL, OpenGL and libmpv development files. Install FFmpeg (including ffprobe), pdfLaTeX with standalone, amsmath, amssymb and xcolor, PGF/TikZ for the example, GNU timeout and Poppler's pdftocairo.
+Build with stable Rust, a C compiler, pkg-config, GTK 3, EGL, OpenGL and libmpv development files. Install FFmpeg (including ffprobe), pdfLaTeX with standalone, amsmath, amssymb and xcolor, PGF/TikZ for the example, GNU timeout and Poppler's pdftocairo and pdfinfo, plus rsvg-convert from librsvg for SVG images.
 
 ~~~sh
 cargo install --path . --locked
@@ -21,10 +21,24 @@ Open a new folder with `texstage AnotherTalk` to start blank. Decks are director
 - Choose **+ Slide** to insert a title slide, section, text, bullets, two columns, comparison, theorem and proof, figure and caption, or blank frame. Double-click a placeholder to fill it. Empty placeholders stay out of the presentation.
 - Click **Text** or **Bullets**, then type on the slide. Press Enter for a new bullet. Inline math uses dollar signs. Click away to see the typeset result, then select the box and drag its right handle to wrap text at a different width. Change the size or switch between body, frame title, bullets, block, example and alert in the inspector.
 - Double-click empty space to add text. Arrow keys nudge a selected object by one pixel, or ten with Shift. Use **LaTeX** for raw TeX and TikZ.
-- Drag media from a file manager or choose **Media**. Drag objects to move them. For media and raw LaTeX, drag the lower right handle to resize proportionally. Double-click video to play or pause.
+- Drag media from a file manager or choose **Place…**. Drag objects to move them. For media and raw LaTeX, drag the lower right handle to resize proportionally. Double-click video to play or pause.
 - Right-click a slide thumbnail to duplicate, move or remove it. Delete removes a selected item. Ctrl+Z and Ctrl+Shift+Z undo and redo outside text fields.
 - Changes save automatically. The editor reloads external edits when clean. If writes conflict, save a copy or reload from disk.
 - **Present** starts at the current slide. Use arrow keys or Page Up and Page Down to navigate, Space for video pause and Esc to return. Videos start on slide entry. Playback depends on local codecs and hardware.
+
+## Placement and alignment
+
+Drop a PDF, SVG, PNG, JPEG, TIFF, BMP, GIF, WebP, video or plot onto the canvas. Select a PDF to choose a page in the inspector. PDFs and SVGs are kept as original files and rendered as transparent textures up to 3200 pixels on the long side. Use self-contained SVGs. Animated image formats are treated as still images.
+
+Pink guides appear when moving and resizing. They align objects to the canvas edges, centers, 100-pixel margins and other objects. Hold Alt for free placement. **☰ → Alignment guides** toggles snapping for the session. The menu also shows the saved deck path and can open its folder.
+
+## Ask an agent
+
+Open **Agent**, choose the current slide or the whole deck, type a request and click **Send**. The request includes the selected object ID, scoped slide JSON and prompt. It includes text, LaTeX and media paths but excludes the media bytes. Only send material you intend to share with the chosen agent.
+
+- With **Use Codex CLI** enabled and no attached client, Send launches a separate ephemeral Codex CLI run with a read-only shell sandbox and a session-specific MCP configuration. This requires a signed-in Codex CLI on PATH. It does not continue an existing chat.
+- To use an external agent, turn off **Use Codex CLI** and use **Copy MCP command**. Configure the copied executable and arguments as a stdio MCP server in your agent for this editor session. Ask the agent to call `get_request` with `wait_seconds` up to 25 and repeat when idle. Sending queues a request. The agent has to read it. Use `propose` to return a summary and optionally the complete replacement slides for the scope. Use ID 0 for new objects. Existing media must come from the supplied scope.
+- Review the proposed slide JSON before applying it, especially raw TeX. Apply makes one undoable change. A conflicting edit prevents an older proposal from overwriting your work. Discard leaves the deck untouched.
 
 ## Headless workflow
 
@@ -32,6 +46,7 @@ Open a new folder with `texstage AnotherTalk` to start blank. Decks are director
 texstage Talk new
 texstage Talk latex 'Frequency response' --x 120 --y 90 --width 800
 texstage Talk latex '$H(f)=1/(1+i f)$' --x 130 --y 390 --width 580
+texstage Talk import figure.pdf --page 2 --x 120 --y 650 --width 480
 texstage Talk import experiment.mp4 --x 840 --y 320 --width 920
 texstage Talk show
 texstage Talk move 2 --y 420
@@ -49,7 +64,7 @@ Early prototype. Run `cargo test` for deck storage and editing tests.
 
 ## Present from USB or the web
 
-Choose **Export HTML** or run one of these commands.
+Choose **☰ → Export HTML** or run one of these commands.
 
 ~~~sh
 texstage examples/live html talk.html

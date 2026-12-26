@@ -9,7 +9,7 @@ serde = {version="1",features=["derive"]}
 serde_json="1"
 anyhow="1"
 tempfile="3"
-image={version="0.25", default-features=false, features=["png","jpeg","webp"]}
+image={version="0.25", default-features=false, features=["png","jpeg","webp","bmp","tiff","gif"]}
 clap={version="4",features=["derive"]}
 rfd={version="0.15",default-features=false,features=["gtk3"]}
 wasmi = "0.46"

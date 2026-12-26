@@ -84,12 +84,15 @@ pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
                 });
             }
             Ok(Box::new(Editor {
+                agent: agent::Panel::new()?,
                 dir,
                 saved: deck.clone(),
                 deck,
                 n,
                 present,
                 sel: None,
+                drag: None,
+                snap: true,
                 cache: HashMap::new(),
                 last_good: HashMap::new(),
                 conflict: false,
@@ -114,12 +117,15 @@ pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
 }
 type Preview = std::result::Result<TextureHandle, String>;
 struct Editor {
+    agent: agent::Panel,
     dir: PathBuf,
     deck: Deck,
     saved: Deck,
     n: usize,
     present: bool,
     sel: Option<u64>,
+    drag: Option<guides::Drag>,
+    snap: bool,
     last_good: HashMap<u64, TextureHandle>,
     conflict: bool,
     cache: HashMap<Content, Option<Preview>>,
@@ -197,7 +203,7 @@ impl Editor {
         self.inline = self.sel.filter(|_| inline);
     }
     fn media(&mut self, file: PathBuf, p: Placement) {
-        match import(&self.dir, &file) {
+        match import(&self.dir, &file, 1) {
             Ok(c) => self.add(c, p),
             Err(e) => self.message = e.to_string(),
         }
@@ -278,6 +284,60 @@ impl Editor {
         let ids: HashSet<_> = self.deck.slides.iter().flatten().map(|i| i.id).collect();
         self.last_good.retain(|id, _| ids.contains(id));
     }
+    fn file_menu(&mut self, ui: &mut Ui) {
+        let (toggle, _) = eg::containers::menu::MenuButton::from_button(
+            Button::new("")
+                .min_size(vec2(34., 34.))
+                .fill(BG)
+                .stroke(Stroke::NONE)
+                .corner_radius(7),
+        )
+        .ui(ui, |ui| {
+            ui.set_max_width(300.);
+            ui.set_min_width(206.);
+            let path = self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone());
+            ui.label(label(&path.join("deck.json").display().to_string()).weak());
+            if ui.button("Show in file manager").clicked() {
+                if let Err(e) = Command::new("xdg-open").arg(path).spawn() {
+                    self.message = e.to_string();
+                }
+                ui.close();
+            }
+            ui.separator();
+            if self.export.is_none()
+                && ui.button("Export HTML…").clicked()
+                && let Some(file) = rfd::FileDialog::new()
+                    .set_file_name("index.html")
+                    .add_filter("HTML", &["html"])
+                    .save_file()
+            {
+                ui.close();
+                let d = self.deck.clone();
+                let dir = self.dir.clone();
+                self.exported = false;
+                self.export = Some(std::thread::spawn(move || {
+                    web::export(&dir, &d, &file, false)
+                }));
+            }
+
+            if self.export.is_some() {
+                ui.spinner();
+                ui.label("Exporting HTML…");
+            }
+            ui.separator();
+            ui.checkbox(&mut self.snap, "Alignment guides")
+                .on_hover_text("Hold Alt while dragging to bypass snapping");
+        });
+        let center = toggle.rect.center();
+        for y in [-5., 0., 5.] {
+            ui.painter().hline(
+                center.x - 8.0..=center.x + 8.,
+                center.y + y,
+                Stroke::new(1.7_f32, INK),
+            );
+        }
+        toggle.on_hover_text("File and view options");
+    }
     fn header(&mut self, ctx: &eg::Context) {
         TopBottomPanel::top("top")
             .exact_height(66.)
@@ -288,6 +348,7 @@ impl Editor {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    self.file_menu(ui);
                     let (logo, _) = ui.allocate_exact_size(vec2(32., 32.), Sense::hover());
                     ui.painter().rect_filled(logo, 8, TEAL);
                     ui.painter().text(
@@ -324,21 +385,10 @@ impl Editor {
                             ctx.send_viewport_cmd(ViewportCommand::Fullscreen(true));
                         }
                         ui.add_space(9.);
-                        if self.export.is_none()
-                            && button(ui, "Export HTML", false)
-                            && let Some(file) = rfd::FileDialog::new()
-                                .set_file_name("index.html")
-                                .add_filter("HTML", &["html"])
-                                .save_file()
-                        {
-                            let d = self.deck.clone();
-                            let dir = self.dir.clone();
-                            self.exported = false;
-                            self.export = Some(std::thread::spawn(move || {
-                                web::export(&dir, &d, &file, false)
-                            }));
+                        if button(ui, "Agent", false) {
+                            self.agent.open = !self.agent.open;
                         }
-                        if button(ui, "Media", false)
+                        if button(ui, "Place…", false)
                             && let Some(path) = rfd::FileDialog::new().pick_file()
                         {
                             self.media(path, Placement::default())
@@ -529,6 +579,7 @@ impl Editor {
                     Content::Text(_) => "Text",
                     Content::Latex(_) => "LaTeX",
                     Content::Video(_) => "Video",
+                    Content::Pdf { .. } => "PDF",
                     Content::Wasm(_) => "Interactive plot",
                     _ => "Image",
                 };
@@ -616,6 +667,20 @@ impl Editor {
                             self.typing = Some(Instant::now());
                         }
                     }
+                    Content::Pdf { path, page, pages } => {
+                        ui.label(path.as_str());
+                        ui.horizontal(|ui| {
+                            ui.label("Page");
+                            if ui.add_enabled(*page > 1, Button::new("‹")).clicked() {
+                                *page -= 1
+                            }
+                            ui.add(DragValue::new(page).range(1..=*pages));
+                            ui.label(format!("of {pages}"));
+                            if ui.add_enabled(*page < *pages, Button::new("›")).clicked() {
+                                *page += 1
+                            }
+                        });
+                    }
                     Content::Image(path) | Content::Video(path) | Content::Wasm(path) => {
                         ui.label(path.as_str());
                         if title == "Video" {
@@ -655,6 +720,74 @@ impl Editor {
                 }
             });
     }
+    fn slide_bounds(&self, item: &Item) -> Rect {
+        let size = self
+            .tex(&item.render_content())
+            .or_else(|| self.last_good.get(&item.id))
+            .map_or(vec2(5., 1.), TextureHandle::size_vec2);
+        let mut rect = bounds(guides::slide(), item, size);
+        if let Content::Text(t) = &item.content
+            && item.empty_text()
+        {
+            rect.set_height(t.size as f32 * 1.4);
+        }
+        rect
+    }
+    fn drag_object(&mut self, ctx: &eg::Context, z: f32) -> guides::Guides {
+        let active = ctx.dragged_id().or_else(|| ctx.drag_stopped_id());
+        let items = &self.deck.slides[self.n];
+        let target = items.iter().enumerate().find(|(_, i)| {
+            active == Some(Id::new(("item", i.id))) || active == Some(Id::new(("resize", i.id)))
+        });
+        let Some((idx, item)) = target else {
+            self.drag = None;
+            return guides::Guides::default();
+        };
+        let resize = active == Some(Id::new(("resize", item.id)));
+        let text = matches!(item.content, Content::Text(_));
+        let (pos, press, alt) = ctx.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.press_origin(),
+                i.modifiers.alt,
+            )
+        });
+        let Some(pos) = pos else {
+            return guides::Guides::default();
+        };
+        if self.drag.as_ref().is_none_or(|d| d.id != item.id) {
+            self.drag = Some(guides::Drag {
+                id: item.id,
+                start: self.slide_bounds(item),
+                origin: press.unwrap_or(pos),
+            });
+        }
+        let raw = self.drag.as_ref().unwrap().candidate(pos, z, resize, text);
+        let (rect, lines) = if self.snap && !alt {
+            let others: Vec<_> = items
+                .iter()
+                .filter(|i| i.id != item.id)
+                .map(|i| self.slide_bounds(i))
+                .collect();
+            guides::align(raw, &others, 5. / z, resize, text)
+        } else {
+            (raw, guides::Guides::default())
+        };
+        let item = &mut self.deck.slides[self.n][idx];
+        item.x = rect.left();
+        item.y = rect.top();
+        item.width = rect.width().min(7680.);
+        if resize && text {
+            self.typing = Some(Instant::now());
+        }
+        if ctx.dragged_id().is_none() {
+            self.drag = None;
+            self.sel = Some(item.id);
+            ctx.request_repaint();
+            return guides::Guides::default();
+        }
+        lines
+    }
     fn canvas(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let area = ui.max_rect().shrink(if self.present { 0. } else { 40. });
         let z = (area.width() / 1920.).min(area.height() / 1080.);
@@ -688,7 +821,7 @@ impl Editor {
                 ui.painter().text(
                     r.center() - vec2(0., 20.),
                     Align2::CENTER_CENTER,
-                    "Drop a video or image here",
+                    "Drop a PDF, image or video here",
                     FontId::proportional(22.),
                     INK,
                 );
@@ -741,6 +874,11 @@ impl Editor {
                 return;
             }
         }
+        let guides = if self.present {
+            guides::Guides::default()
+        } else {
+            self.drag_object(ui.ctx(), z)
+        };
         let mut play = vec![];
         for item in &mut self.deck.slides[self.n] {
             let id = item.id;
@@ -925,7 +1063,7 @@ impl Editor {
                     Sense::click_and_drag(),
                 )
                 .on_hover_cursor(CursorIcon::Grab);
-            if response.clicked() || response.dragged() {
+            if response.clicked() {
                 self.sel = Some(id)
             }
             if response.double_clicked() {
@@ -938,12 +1076,7 @@ impl Editor {
                     self.focus = true
                 }
             }
-            if response.dragged() {
-                let d = response.drag_delta() / z;
-                item.x += d.x;
-                item.y += d.y;
-            }
-            if self.sel == Some(id) {
+            if self.sel == Some(id) || response.dragged() {
                 ui.painter().rect_stroke(
                     rect.expand(4.),
                     2,
@@ -965,21 +1098,12 @@ impl Editor {
                     },
                 );
                 ui.painter().rect_filled(h, 3, TEAL);
-                let drag = ui
-                    .interact(h.expand(4.), Id::new(("resize", id)), Sense::drag())
+                ui.interact(h.expand(4.), Id::new(("resize", id)), Sense::drag())
                     .on_hover_cursor(if is_text {
                         CursorIcon::ResizeHorizontal
                     } else {
                         CursorIcon::ResizeNwSe
                     });
-                if drag.dragged() {
-                    let text = matches!(item.content, Content::Text(_));
-                    if text {
-                        self.typing = Some(Instant::now());
-                    }
-                    item.width = (item.width + drag.drag_delta().x / z)
-                        .clamp(if text { 110. } else { 10. }, 7680.)
-                }
             } else if response.hovered() {
                 p.rect_stroke(
                     rect.expand(3.),
@@ -989,6 +1113,7 @@ impl Editor {
                 );
             }
         }
+        guides.paint(&p, r, z);
         for id in play {
             if let Err(e) = self.playback(id, frame) {
                 self.message = e.to_string()
@@ -1150,6 +1275,10 @@ impl eframe::App for Editor {
                         });
                     });
                 });
+            if let Some(next) = self.agent.show(ctx, &self.deck, self.n, self.sel) {
+                self.deck = next;
+                self.go(self.n);
+            }
             self.rail(ctx);
             self.panel(ctx, frame);
         }
