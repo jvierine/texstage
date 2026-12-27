@@ -31,6 +31,30 @@ fn write_json(root: &Path, name: &str, obj: &impl Serialize) -> Result<()> {
     f.persist(root.join(name))?;
     Ok(())
 }
+// Replay slide-local edits on the other version, following stable item IDs
+// through reorders. A changed slide must still match the entire base slide.
+// Never guess at blank slides or edits that move items between slides.
+fn replay(base: &[Vec<Item>], edits: &[Vec<Item>], onto: &[Vec<Item>]) -> Option<Vec<Vec<Item>>> {
+    if edits.len() != base.len() {
+        return None;
+    }
+    let mut result = onto.to_vec();
+    for (before, after) in base.iter().zip(edits) {
+        if before == after {
+            continue;
+        }
+        if before.is_empty()
+            || after.iter().any(|i| {
+                !before.iter().any(|b| b.id == i.id) && base.iter().flatten().any(|b| b.id == i.id)
+            })
+        {
+            return None;
+        }
+        let index = onto.iter().position(|slide| slide == before)?;
+        result[index] = after.clone();
+    }
+    Some(result)
+}
 fn merge(req: &Request, proposal: &Proposal, deck: &Deck) -> Result<Deck> {
     ensure!(req.id == proposal.id, "Stale proposal");
     let mut draft = deck.clone();
@@ -38,10 +62,6 @@ fn merge(req: &Request, proposal: &Proposal, deck: &Deck) -> Result<Deck> {
         return Ok(draft);
     };
     ensure!(!slides.is_empty(), "The deck needs at least one slide");
-    ensure!(
-        deck.slides == req.slides,
-        "Deck changed. Ask again to use the latest version."
-    );
     for item in slides.iter_mut().flatten() {
         let prior = req.slides.iter().flatten().find(|old| old.id == item.id);
         ensure!(item.id == 0 || prior.is_some(), "Use ID 0 for new items");
@@ -61,7 +81,13 @@ fn merge(req: &Request, proposal: &Proposal, deck: &Deck) -> Result<Deck> {
             draft.next_id += 1
         }
     }
-    draft.slides = slides;
+    draft.slides = if deck.slides == req.slides {
+        slides
+    } else {
+        replay(&req.slides, &slides, &deck.slides)
+            .or_else(|| replay(&req.slides, &deck.slides, &slides))
+            .context("Deck changed. Cannot safely combine these edits. Your version was kept.")?
+    };
     draft.validate()?;
     Ok(draft)
 }
@@ -232,7 +258,8 @@ pub struct Panel {
     root: tempfile::TempDir,
     prompt: String,
     backlog: std::collections::VecDeque<Pending>,
-    paused: bool,
+    active: Option<Pending>,
+    failed: Vec<(Pending, String)>,
     review: bool,
     result: String,
     focus: bool,
@@ -261,7 +288,8 @@ impl Panel {
             root,
             prompt: String::new(),
             backlog: Default::default(),
-            paused: false,
+            active: None,
+            failed: vec![],
             review: false,
             result: String::new(),
             focus: true,
@@ -292,6 +320,7 @@ impl Panel {
             let _ = c.kill();
             let _ = c.wait();
         }
+        self.active = None;
         self.task = None;
         self.reply = None;
         self.notice.clear();
@@ -323,16 +352,29 @@ impl Panel {
         Ok(())
     }
     fn start_next(&mut self, d: &Deck) {
-        if self.task.is_some() || self.paused {
+        if self.task.is_some() {
             return;
         }
-        if let Some(job) = self.backlog.pop_front()
-            && let Err(e) = self.dispatch(d, &job)
-        {
-            self.backlog.push_front(job);
-            self.paused = true;
-            self.notice = e.to_string();
+        while let Some(job) = self.backlog.pop_front() {
+            match self.dispatch(d, &job) {
+                Ok(()) => {
+                    self.active = Some(job);
+                    break;
+                }
+                Err(e) => {
+                    self.failed.push((job, e.to_string()));
+                    self.open = true;
+                }
+            }
         }
+    }
+    fn defer(&mut self, reason: String) {
+        if let Some(job) = self.active.take() {
+            self.failed.push((job, reason.clone()));
+        }
+        self.reset();
+        self.notice = reason;
+        self.open = true;
     }
     fn dispatch(&mut self, deck: &Deck, job: &Pending) -> Result<()> {
         let n = job.resolve(deck)?;
@@ -427,6 +469,8 @@ impl Panel {
         {
             self.reply = Some(reply);
             self.notice.clear();
+        } else if self.status == "Queue failed" && !dir.join(format!("read-{}", req.id)).exists() {
+            self.defer(self.notice.clone());
         } else if self.sent.elapsed() > Duration::from_secs(20) && self.notice.is_empty() {
             self.notice = if dir.join(format!("read-{}", req.id)).exists() {
                 "Codex read the deck. You can keep editing while it works."
@@ -499,8 +543,7 @@ impl Panel {
         match self.accept(d) {
             Ok(next) => next,
             Err(e) => {
-                self.notice = e.to_string();
-                self.open = true;
+                self.defer(e.to_string());
                 None
             }
         }
@@ -639,7 +682,7 @@ impl Panel {
                     {
                         match self.accept(d) {
                             Ok(next) => apply = next,
-                            Err(e) => self.notice = e.to_string(),
+                            Err(e) => self.defer(e.to_string()),
                         }
                     }
                 }
@@ -663,13 +706,36 @@ impl Panel {
                                 });
                             if let Some(i) = remove {
                                 self.backlog.remove(i);
-                                self.paused = false;
                                 self.notice.clear();
                             }
                         });
-                    if self.paused && ui.button("Retry queue").clicked() {
-                        self.paused = false;
-                    }
+                }
+                if !self.failed.is_empty() {
+                    eg::CollapsingHeader::new(format!("{} need attention", self.failed.len()))
+                        .id_salt("failed_prompts")
+                        .show(ui, |ui| {
+                            let mut action = None;
+                            eg::ScrollArea::vertical().id_salt("deferred").max_height(120.).show(ui, |ui| {
+                                for (i, (job, why)) in self.failed.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Retry").clicked() {
+                                            action = Some((i, true));
+                                        }
+                                        if ui.small_button("Remove").clicked() {
+                                            action = Some((i, false));
+                                        }
+                                        ui.label(format!("Slide {} · {} · {why}", job.n + 1, job.prompt));
+                                    });
+                                }
+                            });
+                            if let Some((i, retry)) = action {
+                                let (job, _) = self.failed.remove(i);
+                                if retry {
+                                    self.backlog.push_back(job);
+                                }
+                                self.notice.clear();
+                            }
+                        });
                 }
                 if !self.result.is_empty() {
                     ui.horizontal(|ui| {
@@ -756,6 +822,74 @@ mod tests {
         let second = panel.advance(&first, true).unwrap();
         assert_eq!(second.slides[1][0].x, 200.);
         assert_eq!(first.slides[1][0].x, 100.);
+        Ok(())
+    }
+    #[test]
+    fn independent_edits_survive_reorder_and_next_request_sees_both() -> Result<()> {
+        let mut panel = Panel::new()?;
+        let lock = fs::File::open(panel.root.path().join("session"))?;
+        lock.lock()?;
+        let mut d = Deck::blank();
+        d.slides.push(vec![]);
+        d.add(0, Content::Latex("one".into()), Placement::default());
+        d.add(1, Content::Latex("two".into()), Placement::default());
+        panel.prompt = "change first".into();
+        panel.send(&d, 0, None)?;
+        panel.prompt = "follow up".into();
+        panel.send(&d, 1, None)?;
+        let mut proposed = d.slides.clone();
+        proposed[0][0].x = 321.;
+        let mut extra = proposed[0][0].clone();
+        extra.id = 0;
+        proposed[0].push(extra);
+        call(
+            panel.root.path(),
+            "propose",
+            &json!({"id":1,"summary":"first","slides":proposed}),
+        )?;
+        d.slides[1][0].x = 678.;
+        d.add(1, Content::Latex("user".into()), Placement::default());
+        d.slides.swap(0, 1);
+        let applied = panel.advance(&d, true).unwrap();
+        assert_eq!(applied.slides[0], d.slides[0]);
+        assert_eq!(applied.slides[1][0].x, 321.);
+        assert_eq!(applied.slides[1][1].id, 4);
+        panel.advance(&applied, true);
+        let next = panel.task.as_ref().unwrap();
+        assert_eq!(next.slide, 1);
+        assert_eq!(next.slides, applied.slides);
+        Ok(())
+    }
+    #[test]
+    fn conflict_and_deleted_target_do_not_block_later_prompts() -> Result<()> {
+        let mut panel = Panel::new()?;
+        let lock = fs::File::open(panel.root.path().join("session"))?;
+        lock.lock()?;
+        let mut d = Deck::blank();
+        d.slides.push(vec![]);
+        d.add(0, Content::Latex("a".into()), Placement::default());
+        d.add(1, Content::Latex("b".into()), Placement::default());
+        for (n, text) in [(0, "conflicting"), (1, "removed"), (0, "next")] {
+            panel.prompt = text.into();
+            panel.send(&d, n, None)?;
+        }
+        let mut proposed = d.slides.clone();
+        proposed[0][0].x = 100.;
+        call(
+            panel.root.path(),
+            "propose",
+            &json!({"id":1,"summary":"move","slides":proposed}),
+        )?;
+        d.slides[0][0].x = 200.;
+        d.slides.pop();
+        assert!(panel.advance(&d, true).is_none());
+        panel.advance(&d, true);
+        assert_eq!(panel.failed.len(), 2);
+        assert_eq!(panel.failed[0].0.prompt, "conflicting");
+        assert_eq!(panel.failed[1].0.prompt, "removed");
+        let next = panel.task.as_ref().unwrap();
+        assert_eq!(next.prompt, "next");
+        assert_eq!(next.slides, d.slides);
         Ok(())
     }
     #[test]
