@@ -77,6 +77,23 @@ impl FileJob {
         Ok(FileResult::Cancelled)
     }
 }
+// A file manager can stay alive after the editor closes. Keep its diagnostics
+// in the journal instead of attaching it to TeXStage's terminal.
+fn show_folder(path: &Path) -> Result<()> {
+    let mut command = Command::new("systemd-cat");
+    command.args(["-t", "texstage-files", "--", "xdg-open"]);
+    let mut child = match command.arg(path).stdin(std::process::Stdio::null()).spawn() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Command::new("xdg-open")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .spawn()?,
+        result => result?,
+    };
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
 pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
     let opts = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
@@ -443,7 +460,7 @@ impl Editor {
             let path = self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone());
             ui.label(label(&path.join("deck.json").display().to_string()).weak());
             if ui.button("Show in file manager").clicked() {
-                if let Err(e) = Command::new("xdg-open").arg(path).spawn() {
+                if let Err(e) = show_folder(&path) {
                     self.message = e.to_string();
                 }
                 ui.close();
