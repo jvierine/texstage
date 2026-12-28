@@ -156,7 +156,7 @@ pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
                 });
             }
             Ok(Box::new(Editor {
-                agent: agent::Panel::new()?,
+                agent: agent::Panel::for_deck(&dir, &deck)?,
                 dir,
                 saved: deck.clone(),
                 deck,
