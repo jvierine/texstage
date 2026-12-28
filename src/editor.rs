@@ -802,26 +802,6 @@ impl Editor {
                         self.go(next);
                     }
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.;
-                    ui.label("Background");
-                    let mut color = self.deck.background(self.n);
-                    if ui
-                        .color_edit_button_srgb(&mut color)
-                        .on_hover_text("Choose this slide’s background color")
-                        .changed()
-                    {
-                        self.deck.set_background(self.n, color);
-                    }
-                    if ui
-                        .small_button("↺")
-                        .on_hover_text("Reset to white")
-                        .clicked()
-                    {
-                        self.deck.set_background(self.n, [255; 3]);
-                    }
-                });
-                ui.separator();
                 ui.label(label(&format!("SLIDES     {}", self.deck.slides.len())));
                 ui.add_space(7.);
                 ScrollArea::vertical().show(ui, |ui| {
@@ -978,12 +958,39 @@ impl Editor {
             });
     }
     fn panel(&mut self, ctx: &eg::Context, frame: &mut eframe::Frame) {
-        let Some(id) = self.sel else { return };
         SidePanel::right("properties")
             .exact_width(264.)
             .resizable(false)
             .frame(Frame::new().fill(PAPER).inner_margin(19))
             .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Slide properties").size(18.).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(label(&format!("{:02}", self.n + 1)));
+                    });
+                });
+                ui.push_id(("slide-background", self.n), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Background");
+                        let mut color = self.deck.background(self.n);
+                        if ui
+                            .color_edit_button_srgb(&mut color)
+                            .on_hover_text("Change this slide’s background")
+                            .changed()
+                        {
+                            self.deck.set_background(self.n, color);
+                        }
+                        if ui
+                            .small_button("Reset")
+                            .on_hover_text("Reset this slide to white")
+                            .clicked()
+                        {
+                            self.deck.set_background(self.n, [255; 3]);
+                        }
+                    });
+                });
+                ui.separator();
+                let Some(id) = self.sel else { return };
                 let Some(item) = self.deck.slides[self.n].iter_mut().find(|i| i.id == id) else {
                     return;
                 };
@@ -1813,6 +1820,8 @@ fn drag_thumbnail_and_follow_selection() -> Result<()> {
         deck.add(n, Content::Latex(format!("{n}")), Placement::default());
     }
     deck.set_note(0, "first".into());
+    deck.set_background(0, [9, 10, 11]);
+    deck.set_background(1, [20, 21, 22]);
     let mut editor = Editor::new(
         PathBuf::new(),
         deck,
@@ -1839,8 +1848,8 @@ fn drag_thumbnail_and_follow_selection() -> Result<()> {
         button: PointerButton::Primary,
         modifiers: Modifiers::NONE,
     };
-    let top = pos2(65., 130.);
-    let third = pos2(65., 414.);
+    let top = pos2(65., 80.);
+    let third = pos2(65., 375.);
     tick(&mut editor, vec![]);
     tick(
         &mut editor,
@@ -1851,6 +1860,9 @@ fn drag_thumbnail_and_follow_selection() -> Result<()> {
     assert!(editor.rail_focus);
     assert_eq!(editor.n, 2);
     assert_eq!(editor.deck.notes[2], "first");
+    assert_eq!(editor.deck.background(2), [9, 10, 11]);
+    assert_eq!(editor.deck.background(0), [20, 21, 22]);
+    assert_eq!(editor.deck.background(1), [255; 3]);
     assert_eq!(editor.deck.slides[2][0].id, 1);
     tick(
         &mut editor,
