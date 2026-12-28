@@ -140,12 +140,21 @@ pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
                             .map(|im| {
                                 let size = [im.width() as usize, im.height() as usize];
                                 let image = ColorImage::from_rgba_unmultiplied(size, &im);
-                                ctx.load_texture(
+                                let hit = if matches!(
+                                    c,
+                                    Content::Latex(_) | Content::Image(_) | Content::Pdf { .. }
+                                ) {
+                                    alpha_bounds(&im)
+                                } else {
+                                    Rect::EVERYTHING
+                                };
+                                let handle = ctx.load_texture(
                                     "slide",
                                     image,
                                     TextureOptions::LINEAR
                                         .with_mipmap_mode(Some(TextureFilter::Linear)),
-                                )
+                                );
+                                PreviewImage { handle, hit }
                             })
                             .map_err(|e| e.to_string());
                         if tx.send((c, result)).is_err() {
@@ -172,6 +181,7 @@ pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
                 results,
                 slots: vec![],
                 timelines: HashMap::new(),
+                strip: None,
                 plots: HashMap::new(),
                 undo: vec![],
                 redo: vec![],
@@ -189,7 +199,46 @@ pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
-type Preview = std::result::Result<TextureHandle, String>;
+#[derive(Clone)]
+struct PreviewImage {
+    handle: TextureHandle,
+    hit: Rect,
+}
+impl std::ops::Deref for PreviewImage {
+    type Target = TextureHandle;
+    fn deref(&self) -> &TextureHandle {
+        &self.handle
+    }
+}
+fn alpha_bounds(im: &RgbaImage) -> Rect {
+    let (w, h) = im.dimensions();
+    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+    for (x, y, p) in im.enumerate_pixels() {
+        if p[3] > 12 {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    if right == 0 {
+        return Rect::EVERYTHING;
+    }
+    Rect::from_min_max(
+        pos2(left as f32 / w as f32, top as f32 / h as f32),
+        pos2(right as f32 / w as f32, bottom as f32 / h as f32),
+    )
+}
+fn hit_rect(rect: Rect, hit: Rect) -> Rect {
+    if !hit.is_finite() {
+        return rect;
+    }
+    Rect::from_min_max(
+        rect.min + rect.size() * hit.min.to_vec2(),
+        rect.min + rect.size() * hit.max.to_vec2(),
+    )
+}
+type Preview = std::result::Result<PreviewImage, String>;
 struct Editor {
     agent: agent::Panel,
     dir: PathBuf,
@@ -200,13 +249,14 @@ struct Editor {
     sel: Option<u64>,
     drag: Option<guides::Drag>,
     snap: bool,
-    last_good: HashMap<u64, TextureHandle>,
+    last_good: HashMap<u64, PreviewImage>,
     conflict: bool,
     cache: HashMap<Content, Option<Preview>>,
     jobs: mpsc::Sender<Content>,
     results: mpsc::Receiver<(Content, Preview)>,
     slots: Vec<video::Slot>,
     timelines: HashMap<String, Result<video::Timeline>>,
+    strip: Option<video::Strip>,
     plots: HashMap<u64, Result<plot::Plot>>,
     undo: Vec<Deck>,
     redo: Vec<Deck>,
@@ -231,7 +281,7 @@ fn paint(p: &Painter, r: Rect, t: TextureId) {
     p.image(t, r, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), PAPER);
 }
 impl Editor {
-    fn tex(&self, c: &Content) -> Option<&TextureHandle> {
+    fn tex(&self, c: &Content) -> Option<&PreviewImage> {
         self.cache.get(c)?.as_ref()?.as_ref().ok()
     }
     fn stop(&mut self) {
@@ -445,6 +495,28 @@ impl Editor {
             }
         }
         self.cache.retain(|c, _| live.contains(c));
+        if !self.present {
+            let videos = &self.deck.slides[self.n];
+            let target = videos
+                .iter()
+                .filter(|i| matches!(i.content, Content::Video(_)))
+                .max_by_key(|i| Some(i.id) == self.sel);
+            if let Some(item) = target
+                && let Content::Video(path) = &item.content
+            {
+                if self.strip.as_ref().is_none_or(|s| s.path != *path)
+                    && let Some(size) = self.tex(&item.render_content()).map(|t| t.size())
+                    && let Ok(t) = self
+                        .timelines
+                        .entry(path.clone())
+                        .or_insert_with(|| video::Timeline::probe(&self.dir.join(path)))
+                {
+                    self.strip = Some(video::Strip::new(&self.dir, path, size, t));
+                }
+            } else {
+                self.strip = None;
+            }
+        }
         let ids: HashSet<_> = self.deck.slides.iter().flatten().map(|i| i.id).collect();
         self.last_good.retain(|id, _| ids.contains(id));
     }
@@ -695,6 +767,19 @@ impl Editor {
                         for i in &self.deck.slides[n] {
                             if let Some(t) = self.tex(&i.render_content()) {
                                 paint(&p, bounds(r, i, t.size_vec2()), t.id())
+                            } else if let Some(t) = self.last_good.get(&i.id) {
+                                let mut tid = t.id();
+                                if self.sel == Some(i.id)
+                                    && let Content::Video(path) = &i.content
+                                    && let Some(strip) =
+                                        self.strip.as_mut().filter(|s| &s.path == path)
+                                    && let Some(Ok(timeline)) = self.timelines.get(path)
+                                    && let Some(preview) =
+                                        strip.preview(ui.ctx(), timeline, i.playback.poster_ms)
+                                {
+                                    tid = preview;
+                                }
+                                paint(&p, bounds(r, i, t.size_vec2()), tid)
                             }
                         }
                         let active = n == self.n;
@@ -919,7 +1004,7 @@ impl Editor {
         let size = self
             .tex(&item.render_content())
             .or_else(|| self.last_good.get(&item.id))
-            .map_or(vec2(5., 1.), TextureHandle::size_vec2);
+            .map_or(vec2(5., 1.), |t| t.size_vec2());
         let mut rect = bounds(guides::slide(), item, size);
         if let Content::Text(t) = &item.content
             && item.empty_text()
@@ -1179,6 +1264,16 @@ impl Editor {
                 p.rect_stroke(rect, 2, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
             } else if let Some(t) = tex {
                 let mut tid = t.id();
+                if !self.present
+                    && self.sel == Some(id)
+                    && preview.is_none_or(|p| p.is_err())
+                    && let Content::Video(path) = &item.content
+                    && let Some(strip) = self.strip.as_mut().filter(|s| &s.path == path)
+                    && let Some(Ok(timeline)) = self.timelines.get(path)
+                    && let Some(id) = strip.preview(ui.ctx(), timeline, item.playback.poster_ms)
+                {
+                    tid = id;
+                }
                 if let Some(slot) = self.slots.iter_mut().find(|s| s.item == Some(id)) {
                     match slot.draw() {
                         Ok(true) => tid = slot.id,
@@ -1253,9 +1348,10 @@ impl Editor {
             if self.present {
                 continue;
             }
+            let clickable = tex.map_or(rect, |t| hit_rect(rect, t.hit));
             let response = ui
                 .interact(
-                    rect.intersect(r),
+                    clickable.intersect(r),
                     Id::new(("item", id)),
                     Sense::click_and_drag(),
                 )
@@ -1512,4 +1608,19 @@ impl eframe::App for Editor {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.stop()
     }
+}
+
+#[test]
+fn title_overlay_leaves_video_selectable() -> Result<()> {
+    let img = typeset(
+        r"\begin{tikzpicture}[x=1pt,y=1pt]
+\path[use as bounding box] (0,0) rectangle (958,538);
+\fill[black] (539,0) rectangle (958,538);
+\end{tikzpicture}",
+    )?;
+    let overlay = hit_rect(guides::slide(), alpha_bounds(&img));
+    assert!(!overlay.contains(pos2(540., 540.)));
+    assert!(overlay.contains(pos2(1550., 540.)));
+    assert!((overlay.left() - 1080.).abs() < 4.);
+    Ok(())
 }

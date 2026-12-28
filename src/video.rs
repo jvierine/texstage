@@ -212,6 +212,8 @@ impl Timeline {
                 f + 1,
                 f as f64 / self.fps
             ));
+        } else {
+            ui.label("Stopped");
         }
         let row = |ui: &mut egui::Ui, title: &str, f: &mut u64, low: u64, high: u64| {
             let old = *f;
@@ -227,10 +229,11 @@ impl Timeline {
                         *f = current.unwrap().clamp(low, high);
                     }
                 });
+                let mut n = *f + 1;
+                ui.spacing_mut().slider_width = ui.available_width();
+                ui.add(egui::Slider::new(&mut n, low + 1..=high + 1).show_value(false));
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().slider_width = 98.;
-                    let mut n = *f + 1;
-                    ui.add(egui::Slider::new(&mut n, low + 1..=high + 1).show_value(false));
+                    ui.small("Frame");
                     ui.add(
                         egui::DragValue::new(&mut n)
                             .range(low + 1..=high + 1)
@@ -269,6 +272,107 @@ impl Timeline {
                 *clip = Settings::default()
             }
         });
+    }
+}
+
+// Decode a bounded, low-resolution strip off the UI thread. Only one movie
+// is retained. The normal poster renderer supplies full resolution on release.
+pub struct Strip {
+    pub path: String,
+    stride: u64,
+    frames: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    size: [usize; 2],
+    texture: Option<(usize, egui::TextureHandle)>,
+}
+
+impl Strip {
+    pub fn new(dir: &Path, path: &str, source: [usize; 2], timeline: &Timeline) -> Self {
+        let stride = timeline.frames.div_ceil(1200).max(1);
+        let max_pixels = 200. * 1024. * 1024. / (3. * timeline.frames.div_ceil(stride) as f64);
+        let scale = (max_pixels / (source[0] * source[1]) as f64)
+            .sqrt()
+            .min(480. / source[0].max(source[1]) as f64)
+            .min(1.);
+        let size = source.map(|n| ((n as f64 * scale).floor() as usize).max(1));
+        let frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let weak = std::sync::Arc::downgrade(&frames);
+        let src = dir.join(path);
+        std::thread::spawn(move || {
+            use std::{io::Read, process::Stdio};
+            let [w, h] = size;
+            let filter = format!("select='not(mod(n,{stride}))',scale={w}:{h}:flags=area");
+            let Ok(mut child) = Command::new("ffmpeg")
+                .args(["-nostdin", "-v", "error", "-threads", "4", "-i"])
+                .arg(src)
+                .args([
+                    "-map",
+                    "0:v:0",
+                    "-vf",
+                    &filter,
+                    "-fps_mode",
+                    "passthrough",
+                    "-threads",
+                    "2",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-f",
+                    "rawvideo",
+                    "-",
+                ])
+                .stdout(Stdio::piped())
+                .spawn()
+            else {
+                return;
+            };
+            let mut pipe = child.stdout.take().unwrap();
+            let bytes = w * h * 3;
+            for _ in 0..1200.min(200 * 1024 * 1024 / bytes) {
+                let mut data = vec![0; bytes];
+                if pipe.read_exact(&mut data).is_err() {
+                    break;
+                }
+                let Some(frames) = weak.upgrade() else { break };
+                frames.lock().unwrap().push(data);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+        Self {
+            path: path.to_owned(),
+            stride,
+            frames,
+            size,
+            texture: None,
+        }
+    }
+
+    pub fn preview(
+        &mut self,
+        ctx: &egui::Context,
+        t: &Timeline,
+        ms: u64,
+    ) -> Option<egui::TextureId> {
+        let index = ((t.frame(ms) + self.stride / 2) / self.stride)
+            .min((t.frames - 1) / self.stride) as usize;
+        if let Some((i, tex)) = &self.texture
+            && *i == index
+        {
+            return Some(tex.id());
+        }
+        let frames = self.frames.lock().unwrap();
+        let pixels = frames.get(index)?;
+        let image = egui::ColorImage::from_rgb(self.size, pixels);
+        drop(frames);
+        if let Some((i, tex)) = &mut self.texture {
+            tex.set(image, egui::TextureOptions::LINEAR);
+            *i = index;
+        } else {
+            self.texture = Some((
+                index,
+                ctx.load_texture("scrub", image, egui::TextureOptions::LINEAR),
+            ));
+        }
+        self.texture.as_ref().map(|(_, tex)| tex.id())
     }
 }
 
@@ -365,6 +469,17 @@ mod tests {
         let original = fs::read(&path)?;
         let timeline = Timeline::probe(&path)?;
         assert_eq!(timeline.frames, 24);
+        let strip = Strip::new(tmp.path(), "original.mp4", [64, 64], &timeline);
+        for _ in 0..200 {
+            if strip.frames.lock().unwrap().len() == 24 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let frames = strip.frames.lock().unwrap();
+        assert_eq!(frames.len(), 24);
+        assert!(frames[11][0] > 220 && frames[12][2] > 220);
+        drop(frames);
         let mut d = Deck::blank();
         d.add(
             0,
