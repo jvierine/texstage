@@ -116,6 +116,9 @@ impl Item {
     pub fn render_content(&self) -> Content {
         match &self.content {
             Content::Text(t) => Content::Latex(t.latex(self.width)),
+            Content::Video(path) if self.playback.poster_ms != 0 => {
+                Content::Poster(path.clone(), self.playback.poster_ms)
+            }
             c => c.clone(),
         }
     }

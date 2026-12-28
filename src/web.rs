@@ -12,11 +12,23 @@ fn png(dir: &Path, c: &Content) -> Result<String> {
         STANDARD.encode(bytes.into_inner())
     ))
 }
-fn movie(dir: &Path, path: &str) -> Result<tempfile::NamedTempFile> {
+fn movie(dir: &Path, path: &str, clip: video::Settings) -> Result<tempfile::NamedTempFile> {
     let file = tempfile::Builder::new().suffix(".mp4").tempfile()?;
-    let status = Command::new("ffmpeg")
-        .args(["-nostdin", "-loglevel", "error", "-y", "-i"])
-        .arg(dir.join(path).canonicalize()?)
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        &video::seconds(clip.start_ms),
+        "-i",
+    ])
+    .arg(dir.join(path).canonicalize()?);
+    if let Some(end) = clip.end_ms {
+        cmd.args(["-t", &video::seconds(end - clip.start_ms)]);
+    }
+    let status = cmd
         .args([
             "-map",
             "0:v:0",
@@ -73,10 +85,11 @@ pub fn export(dir: &Path, d: &Deck, out: &Path, separate: bool) -> Result<()> {
             let poster = png(dir, &i.render_content())?;
             match &i.content {
                 Content::Video(path) => {
-                    let mp4 = movie(dir, path)?;
+                    let mp4 = movie(dir, path, i.playback)?;
+                    let looping = if i.playback.looping { " loop" } else { "" };
                     write!(
                         html,
-                        r#"<video style="{style}" playsinline preload="metadata" poster="{poster}" src=""#
+                        r#"<video style="{style}"{looping} playsinline preload="metadata" poster="{poster}" src=""#
                     )?;
                     if separate {
                         let mut asset = tempfile::Builder::new()

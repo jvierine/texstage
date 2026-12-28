@@ -171,6 +171,7 @@ pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
                 jobs,
                 results,
                 slots: vec![],
+                timelines: HashMap::new(),
                 plots: HashMap::new(),
                 undo: vec![],
                 redo: vec![],
@@ -205,6 +206,7 @@ struct Editor {
     jobs: mpsc::Sender<Content>,
     results: mpsc::Receiver<(Content, Preview)>,
     slots: Vec<video::Slot>,
+    timelines: HashMap<String, Result<video::Timeline>>,
     plots: HashMap<u64, Result<plot::Plot>>,
     undo: Vec<Deck>,
     redo: Vec<Deck>,
@@ -258,7 +260,7 @@ impl Editor {
             return Ok(());
         };
         let [w, h] = self
-            .tex(&item.content)
+            .tex(&item.render_content())
             .context("Wait for video preview")?
             .size();
         if self.slots.iter().all(|s| s.item.is_some()) {
@@ -268,7 +270,7 @@ impl Editor {
             .iter_mut()
             .find(|s| s.item.is_none())
             .unwrap()
-            .start(id, &self.dir.join(path), w, h)
+            .start(id, &self.dir.join(path), w, h, item.playback)
     }
     fn add(&mut self, c: Content, p: Placement) {
         self.focus = matches!(c, Content::Latex(_) | Content::Text(_));
@@ -730,6 +732,7 @@ impl Editor {
                     Content::Text(_) => "Text",
                     Content::Latex(_) => "LaTeX",
                     Content::Video(_) => "Video",
+                    Content::Poster(_, _) => unreachable!(),
                     Content::Pdf { .. } => "PDF",
                     Content::Wasm(_) => "Interactive plot",
                     _ => "Image",
@@ -743,130 +746,171 @@ impl Editor {
                         }
                     });
                 });
-                ui.add_space(10.);
                 let mut play = false;
-                let key = item.render_content();
-                match &mut item.content {
-                    Content::Text(t) => {
-                        let prev = t.style;
-                        ui.label(label("Style"));
-                        ComboBox::from_id_salt("box-style")
-                            .selected_text(t.style.label())
-                            .width(206.)
-                            .show_ui(ui, |ui| {
-                                for choice in [
-                                    BoxStyle::Title,
-                                    BoxStyle::Body,
-                                    BoxStyle::Bullets,
-                                    BoxStyle::Block,
-                                    BoxStyle::Example,
-                                    BoxStyle::Alert,
+                let mut remove = false;
+                ScrollArea::vertical()
+                    .id_salt(("property-scroll", id))
+                    .show(ui, |ui| {
+                        ui.add_space(10.);
+                        let key = item.render_content();
+                        match &mut item.content {
+                            Content::Text(t) => {
+                                let prev = t.style;
+                                ui.label(label("Style"));
+                                ComboBox::from_id_salt("box-style")
+                                    .selected_text(t.style.label())
+                                    .width(206.)
+                                    .show_ui(ui, |ui| {
+                                        for choice in [
+                                            BoxStyle::Title,
+                                            BoxStyle::Body,
+                                            BoxStyle::Bullets,
+                                            BoxStyle::Block,
+                                            BoxStyle::Example,
+                                            BoxStyle::Alert,
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut t.style,
+                                                choice,
+                                                choice.label(),
+                                            );
+                                        }
+                                    });
+                                if prev != t.style && t.size == prev.size() {
+                                    t.size = t.style.size()
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("Size");
+                                    ui.add(
+                                        DragValue::new(&mut t.size).range(16..=144).suffix(" px"),
+                                    );
+                                });
+                                if t.style.block() {
+                                    ui.label(label("Heading"));
+                                    if ui
+                                        .add(
+                                            TextEdit::singleline(&mut t.heading)
+                                                .hint_text(t.style.label())
+                                                .desired_width(204.),
+                                        )
+                                        .changed()
+                                    {
+                                        self.typing = Some(Instant::now())
+                                    }
+                                }
+                                if button(ui, "Edit on slide", false) {
+                                    self.inline = Some(id);
+                                    self.focus = true
+                                }
+                                ui.label(label(if t.style == BoxStyle::Bullets {
+                                    "One bullet per line. Use $…$ for math."
+                                } else {
+                                    "Double-click to edit. Use $…$ for math."
+                                }));
+                                if let Some(Some(Err(e))) = self.cache.get(&key) {
+                                    ui.colored_label(Color32::DARK_RED, e);
+                                }
+                            }
+                            Content::Latex(s) => {
+                                ui.label(label("SOURCE"));
+                                let text = ui.add(
+                                    TextEdit::multiline(s)
+                                        .code_editor()
+                                        .desired_rows(7)
+                                        .desired_width(204.)
+                                        .margin(9),
+                                );
+                                if self.focus {
+                                    text.request_focus();
+                                    self.focus = false
+                                }
+                                if let Some(Some(Err(e))) = self.cache.get(&item.render_content()) {
+                                    ui.colored_label(Color32::DARK_RED, e);
+                                }
+                                if text.changed() {
+                                    self.typing = Some(Instant::now());
+                                }
+                            }
+                            Content::Pdf { path, page, pages } => {
+                                ui.label(path.as_str());
+                                ui.horizontal(|ui| {
+                                    ui.label("Page");
+                                    if ui.add_enabled(*page > 1, Button::new("‹")).clicked() {
+                                        *page -= 1
+                                    }
+                                    ui.add(DragValue::new(page).range(1..=*pages));
+                                    ui.label(format!("of {pages}"));
+                                    if ui.add_enabled(*page < *pages, Button::new("›")).clicked()
+                                    {
+                                        *page += 1
+                                    }
+                                });
+                            }
+                            Content::Image(path) | Content::Wasm(path) => {
+                                ui.label(path.as_str());
+                            }
+                            Content::Poster(_, _) => unreachable!(),
+                            Content::Video(path) => {
+                                ui.label(path.as_str());
+                                let slot = self.slots.iter_mut().find(|s| s.item == Some(id));
+                                let position = slot.as_ref().map(|s| s.position);
+                                let playing = slot.as_ref().is_some_and(|s| !s.paused);
+                                let mut stop = false;
+                                ui.horizontal(|ui| {
+                                    play = button(ui, if playing { "Pause" } else { "Play" }, true);
+                                    stop = ui
+                                        .add_enabled(position.is_some(), Button::new("Stop"))
+                                        .clicked();
+                                });
+                                let old = item.playback;
+                                match self.timelines.entry(path.clone()).or_insert_with(|| {
+                                    video::Timeline::probe(&self.dir.join(&*path))
+                                }) {
+                                    Ok(t) => t.controls(ui, &mut item.playback, position),
+                                    Err(e) => {
+                                        ui.colored_label(Color32::DARK_RED, e.to_string());
+                                    }
+                                }
+                                if let Some(slot) = slot
+                                    && (stop || old != item.playback)
+                                {
+                                    slot.stop();
+                                }
+                                if old.poster_ms != item.playback.poster_ms {
+                                    self.typing = Some(Instant::now());
+                                }
+                                if let Some(Some(Err(e))) = self.cache.get(&key) {
+                                    ui.colored_label(Color32::DARK_RED, e);
+                                }
+                            }
+                        }
+                        ui.add_space(12.);
+                        ui.separator();
+                        ui.add_space(8.);
+                        ui.label(label("Placement"));
+                        Grid::new("position")
+                            .spacing(vec2(18., 12.))
+                            .show(ui, |ui| {
+                                for (key, v) in [
+                                    ("X", &mut item.x),
+                                    ("Y", &mut item.y),
+                                    ("Width", &mut item.width),
                                 ] {
-                                    ui.selectable_value(&mut t.style, choice, choice.label());
+                                    ui.label(key);
+                                    let mut drag = DragValue::new(v).speed(1.).suffix(" px");
+                                    if key == "Width" {
+                                        drag = drag.range(1.0..=7680.)
+                                    }
+                                    ui.add_sized([132., 28.], drag);
+                                    ui.end_row();
                                 }
                             });
-                        if prev != t.style && t.size == prev.size() {
-                            t.size = t.style.size()
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Size");
-                            ui.add(DragValue::new(&mut t.size).range(16..=144).suffix(" px"));
-                        });
-                        if t.style.block() {
-                            ui.label(label("Heading"));
-                            if ui
-                                .add(
-                                    TextEdit::singleline(&mut t.heading)
-                                        .hint_text(t.style.label())
-                                        .desired_width(204.),
-                                )
-                                .changed()
-                            {
-                                self.typing = Some(Instant::now())
-                            }
-                        }
-                        if button(ui, "Edit on slide", false) {
-                            self.inline = Some(id);
-                            self.focus = true
-                        }
-                        ui.label(label(if t.style == BoxStyle::Bullets {
-                            "One bullet per line. Use $…$ for math."
-                        } else {
-                            "Double-click to edit. Use $…$ for math."
-                        }));
-                        if let Some(Some(Err(e))) = self.cache.get(&key) {
-                            ui.colored_label(Color32::DARK_RED, e);
-                        }
-                    }
-                    Content::Latex(s) => {
-                        ui.label(label("SOURCE"));
-                        let text = ui.add(
-                            TextEdit::multiline(s)
-                                .code_editor()
-                                .desired_rows(7)
-                                .desired_width(204.)
-                                .margin(9),
-                        );
-                        if self.focus {
-                            text.request_focus();
-                            self.focus = false
-                        }
-                        if let Some(Some(Err(e))) = self.cache.get(&item.render_content()) {
-                            ui.colored_label(Color32::DARK_RED, e);
-                        }
-                        if text.changed() {
-                            self.typing = Some(Instant::now());
-                        }
-                    }
-                    Content::Pdf { path, page, pages } => {
-                        ui.label(path.as_str());
-                        ui.horizontal(|ui| {
-                            ui.label("Page");
-                            if ui.add_enabled(*page > 1, Button::new("‹")).clicked() {
-                                *page -= 1
-                            }
-                            ui.add(DragValue::new(page).range(1..=*pages));
-                            ui.label(format!("of {pages}"));
-                            if ui.add_enabled(*page < *pages, Button::new("›")).clicked() {
-                                *page += 1
-                            }
-                        });
-                    }
-                    Content::Image(path) | Content::Video(path) | Content::Wasm(path) => {
-                        ui.label(path.as_str());
-                        if title == "Video" {
-                            let playing =
-                                self.slots.iter().any(|v| v.item == Some(id) && !v.paused);
-                            play = button(ui, if playing { "Pause" } else { "Play" }, false)
-                        }
-                    }
-                }
-                ui.add_space(12.);
-                ui.separator();
-                ui.add_space(8.);
-                ui.label(label("Placement"));
-                Grid::new("position")
-                    .spacing(vec2(18., 12.))
-                    .show(ui, |ui| {
-                        for (key, v) in [
-                            ("X", &mut item.x),
-                            ("Y", &mut item.y),
-                            ("Width", &mut item.width),
-                        ] {
-                            ui.label(key);
-                            let mut drag = DragValue::new(v).speed(1.).suffix(" px");
-                            if key == "Width" {
-                                drag = drag.range(1.0..=7680.)
-                            }
-                            ui.add_sized([132., 28.], drag);
-                            ui.end_row();
-                        }
+                        ui.add_space(15.);
+                        remove = button(ui, "Remove", false);
                     });
-                ui.add_space(15.);
-                if button(ui, "Remove", false) {
+                if remove {
                     self.remove()
-                }
-                if play && let Err(e) = self.playback(id, frame) {
+                } else if play && let Err(e) = self.playback(id, frame) {
                     self.message = e.to_string()
                 }
             });
@@ -1042,8 +1086,10 @@ impl Editor {
                 .get(&item.render_content())
                 .and_then(|t| t.as_ref());
             let tex = preview.and_then(|a| a.as_ref().ok());
-            if matches!(item.content, Content::Latex(_) | Content::Text(_))
-                && let Some(t) = tex
+            if matches!(
+                item.content,
+                Content::Latex(_) | Content::Text(_) | Content::Video(_)
+            ) && let Some(t) = tex
             {
                 self.last_good.insert(id, t.clone());
             }

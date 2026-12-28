@@ -112,15 +112,23 @@ struct Item {
     y: f32,
     width: f32,
     content: Content,
+    #[serde(default, skip_serializing_if = "video::Settings::is_default")]
+    playback: video::Settings,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Hash, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Content {
     Text(TextBox),
     Latex(String),
-    Pdf { path: String, page: u32, pages: u32 },
+    Pdf {
+        path: String,
+        page: u32,
+        pages: u32,
+    },
     Image(String),
     Video(String),
+    #[serde(skip)]
+    Poster(String, u64),
     Wasm(String),
 }
 impl Item {
@@ -147,6 +155,7 @@ impl Deck {
             y: if title { 52. } else { 160. },
             width: if title { 1720. } else { 700. },
             content,
+            playback: Default::default(),
         };
         item.place(p);
         self.slides[n].push(item);
@@ -176,6 +185,15 @@ impl Deck {
         ensure!(!self.slides.is_empty(), "No slides");
         let mut ids = std::collections::HashSet::new();
         for i in self.slides.iter().flatten() {
+            ensure!(
+                i.playback.is_default()
+                    || (matches!(i.content, Content::Video(_))
+                        && i.playback
+                            .end_ms
+                            .is_none_or(|end| end > i.playback.start_ms)),
+                "Invalid video trim for item {}",
+                i.id
+            );
             ensure!(
                 ids.insert(i.id) && i.id < self.next_id,
                 "Invalid ID {}",
@@ -383,9 +401,14 @@ fn raster(dir: &Path, c: &Content) -> Result<RgbaImage> {
             Ok(image::load_from_memory(&out.stdout)?.into_rgba8())
         }
         Content::Image(s) => Ok(image::open(dir.join(s))?.into_rgba8()),
-        Content::Video(s) => {
+        Content::Video(s) | Content::Poster(s, _) => {
+            let ms = if let Content::Poster(_, ms) = c {
+                *ms
+            } else {
+                0
+            };
             let out = Command::new("ffmpeg")
-                .args(["-v", "error", "-i"])
+                .args(["-v", "error", "-ss", &video::seconds(ms), "-i"])
                 .arg(dir.join(s).canonicalize()?)
                 .args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "-"])
                 .output()?;

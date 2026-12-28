@@ -25,7 +25,7 @@ void player_close(Player *p) {
     free(p);
 }
 
-Player *player_open(const char *path, GLuint texture, int w, int h) {
+Player *player_open(const char *path, GLuint texture, int w, int h, const char *start, const char *end, int looping) {
     Player *p = calloc(1, sizeof *p);
     if (!p) return NULL;
     mpv_handle *m = p->mpv = mpv_create();
@@ -35,7 +35,14 @@ Player *player_open(const char *path, GLuint texture, int w, int h) {
     mpv_set_option_string(m, "keep-open", "yes");
     mpv_set_option_string(m, "audio-display", "no");
     mpv_set_option_string(m, "osc", "no");
+    if (mpv_set_option_string(m,"start",start)<0) goto fail;
+    if (looping && end) {
+        if (mpv_set_option_string(m,"ab-loop-a",start)<0 ||
+            mpv_set_option_string(m,"ab-loop-b",end)<0) goto fail;
+    } else if (end && mpv_set_option_string(m,"end",end)<0) goto fail;
     if (mpv_initialize(m) < 0) goto fail;
+    mpv_observe_property(m, 1, "eof-reached", MPV_FORMAT_FLAG);
+    mpv_observe_property(m, 2, "time-pos", MPV_FORMAT_DOUBLE);
     mpv_opengl_init_params gl = {resolve, NULL};
     mpv_render_param params[] = {
         {MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_API_TYPE_OPENGL},
@@ -66,10 +73,23 @@ void player_pause(Player *p, int paused) {
     mpv_set_property_async(p->mpv,0,"pause",MPV_FORMAT_FLAG,&paused);
 }
 
-int player_draw(Player *p) {
+void player_restart(Player *p, const char *start) {
+    const char *seek[] = {"seek",start,"absolute+exact",NULL};
+    mpv_command_async(p->mpv,0,seek);
+    player_pause(p,0);
+}
+
+int player_draw(Player *p, double *position, int *ended) {
     for (;;) {
         mpv_event *e = mpv_wait_event(p->mpv,0);
         if (e->event_id == MPV_EVENT_NONE) break;
+        if (e->event_id == MPV_EVENT_PROPERTY_CHANGE) {
+            mpv_event_property *prop = e->data;
+            if (prop->format == MPV_FORMAT_DOUBLE && e->reply_userdata == 2)
+                *position = *(double *)prop->data;
+            if (prop->format == MPV_FORMAT_FLAG && e->reply_userdata == 1)
+                *ended = *(int *)prop->data;
+        }
         if (e->event_id == MPV_EVENT_END_FILE &&
             ((mpv_event_end_file *)e->data)->error < 0) return -1;
     }
