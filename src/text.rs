@@ -165,6 +165,9 @@ impl Template {
     pub fn insert(self, deck: &mut Deck, n: usize) {
         use Style::*;
         deck.slides.insert(n, vec![]);
+        if !deck.backgrounds.is_empty() {
+            deck.backgrounds.insert(n, [255; 3]);
+        }
         if !deck.notes.is_empty() {
             deck.notes.insert(n, String::new());
         }

@@ -802,6 +802,26 @@ impl Editor {
                         self.go(next);
                     }
                 }
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.;
+                    ui.label("Background");
+                    let mut color = self.deck.background(self.n);
+                    if ui
+                        .color_edit_button_srgb(&mut color)
+                        .on_hover_text("Choose this slide’s background color")
+                        .changed()
+                    {
+                        self.deck.set_background(self.n, color);
+                    }
+                    if ui
+                        .small_button("↺")
+                        .on_hover_text("Reset to white")
+                        .clicked()
+                    {
+                        self.deck.set_background(self.n, [255; 3]);
+                    }
+                });
+                ui.separator();
                 ui.label(label(&format!("SLIDES     {}", self.deck.slides.len())));
                 ui.add_space(7.);
                 ScrollArea::vertical().show(ui, |ui| {
@@ -832,6 +852,9 @@ impl Editor {
                                     self.deck.next_id += 1;
                                 }
                                 self.deck.slides.insert(n + 1, copy);
+                                if !self.deck.backgrounds.is_empty() {
+                                    self.deck.backgrounds.insert(n + 1, self.deck.background(n));
+                                }
                                 if !self.deck.notes.is_empty() {
                                     self.deck.notes.insert(n + 1, self.deck.notes[n].clone());
                                 }
@@ -862,6 +885,9 @@ impl Editor {
                                 .clicked()
                             {
                                 self.deck.slides.remove(n);
+                                if !self.deck.backgrounds.is_empty() {
+                                    self.deck.backgrounds.remove(n);
+                                }
                                 if !self.deck.notes.is_empty() {
                                     self.deck.notes.remove(n);
                                 }
@@ -873,7 +899,9 @@ impl Editor {
                         if removed {
                             break;
                         }
-                        ui.painter().rect_filled(r, 4, PAPER);
+                        let [red, green, blue] = self.deck.background(n);
+                        ui.painter()
+                            .rect_filled(r, 4, Color32::from_rgb(red, green, blue));
                         let p = ui.painter_at(r);
                         for i in &self.deck.slides[n] {
                             if let Some(t) = self.tex(&i.render_content()) {
@@ -1218,6 +1246,8 @@ impl Editor {
         let area = ui.max_rect().shrink(if self.present { 0. } else { 40. });
         let z = (area.width() / 1920.).min(area.height() / 1080.);
         let r = Rect::from_center_size(area.center(), vec2(1920., 1080.) * z);
+        let [red, green, blue] = self.deck.background(self.n);
+        let background = Color32::from_rgb(red, green, blue);
         if !self.present {
             for i in 1..=7 {
                 ui.painter().rect_filled(
@@ -1243,20 +1273,21 @@ impl Editor {
                 self.sel = None
             }
             if self.deck.slides[self.n].is_empty() {
-                ui.painter().rect_filled(r, 1, PAPER);
+                ui.painter().rect_filled(r, 1, background);
+                let dark = background.intensity() < 0.5;
                 ui.painter().text(
                     r.center() - vec2(0., 20.),
                     Align2::CENTER_CENTER,
                     "Drop a PDF, image or video here",
                     FontId::proportional(22.),
-                    INK,
+                    if dark { PAPER } else { INK },
                 );
                 ui.painter().text(
                     r.center() + vec2(0., 17.),
                     Align2::CENTER_CENTER,
                     "Double-click to add text, or choose LaTeX for equations",
                     FontId::proportional(15.),
-                    MUTED,
+                    if dark { LINE } else { MUTED },
                 );
             }
             let (files, at) = ui.input(|i| (i.raw.dropped_files.clone(), i.pointer.latest_pos()));
@@ -1276,7 +1307,7 @@ impl Editor {
         }
         let p = ui.painter_at(r);
         if self.present || !self.deck.slides[self.n].is_empty() {
-            p.rect_filled(r, 0, PAPER);
+            p.rect_filled(r, 0, background);
         }
         if self.present {
             let pending = self
@@ -1808,8 +1839,8 @@ fn drag_thumbnail_and_follow_selection() -> Result<()> {
         button: PointerButton::Primary,
         modifiers: Modifiers::NONE,
     };
-    let top = pos2(65., 80.);
-    let third = pos2(65., 370.);
+    let top = pos2(65., 130.);
+    let third = pos2(65., 414.);
     tick(&mut editor, vec![]);
     tick(
         &mut editor,

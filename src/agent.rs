@@ -109,24 +109,42 @@ fn merge(req: &Request, proposal: &Proposal, deck: &Deck) -> Result<Deck> {
             .or_else(|| replay(&req.slides, &deck.slides, &slides))
             .context("Deck changed. Cannot safely combine these edits. Your version was kept.")?
     };
-    // Speaker notes stay local. Follow stable item IDs through slide moves.
-    if !deck.notes.is_empty() {
-        draft.notes = vec![String::new(); draft.slides.len()];
-        for (n, note) in deck.notes.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
-            let original = &deck.slides[n];
-            let mut targets = draft.slides.iter().enumerate().filter(|(_, slide)| {
-                slide
-                    .iter()
-                    .any(|i| original.iter().any(|old| old.id == i.id))
-            });
-            let target=targets.next().map(|(j,_)|j).or_else(||{
-                (original.is_empty() && draft.slides.len()==deck.slides.len() && draft.slides[n].is_empty()).then_some(n)
-            }).context("Cannot locate a slide with speaker notes. Preserve an original item on that slide.")?;
+    // Slide metadata stays local and follows stable item IDs through reorders.
+    draft.notes.clear();
+    draft.backgrounds.clear();
+    let mut assigned = std::collections::HashSet::new();
+    for (n, original) in deck.slides.iter().enumerate() {
+        let note = deck.notes.get(n).filter(|s| !s.is_empty());
+        let color = deck.background(n);
+        if note.is_none() && color == [255; 3] {
+            continue;
+        }
+        let mut targets = draft.slides.iter().enumerate().filter(|(_, slide)| {
+            slide
+                .iter()
+                .any(|i| original.iter().any(|old| old.id == i.id))
+        });
+        let target = targets.next().map(|(j, _)| j).or_else(|| {
+            (draft.slides.len() == deck.slides.len()
+                && (original.is_empty() || draft.slides[n].iter().all(|i| i.id >= deck.next_id)))
+            .then_some(n)
+        });
+        let Some(target) = target else {
             ensure!(
-                targets.next().is_none() && draft.notes[target].is_empty(),
-                "Cannot safely assign speaker notes after splitting or merging slides"
+                note.is_none(),
+                "Cannot locate a slide with speaker notes. Preserve an original item on that slide."
             );
-            draft.notes[target] = note.clone();
+            continue;
+        };
+        ensure!(
+            targets.next().is_none() && assigned.insert(target),
+            "Cannot safely assign slide notes or backgrounds after splitting or merging slides"
+        );
+        if let Some(note) = note {
+            draft.set_note(target, note.clone());
+        }
+        if color != [255; 3] {
+            draft.set_background(target, color);
         }
     }
     draft.validate()?;
@@ -202,6 +220,7 @@ fn call(root: &Path, method: &str, args: &Value) -> Result<String> {
                 next_id: req.slides.iter().flatten().map(|i| i.id).max().unwrap_or(0) + 1,
                 slides: req.slides.clone(),
                 notes: vec![],
+                backgrounds: vec![],
             };
             if p.slides.as_ref().is_some_and(Vec::is_empty) {
                 p.slides = None
@@ -869,6 +888,7 @@ mod tests {
         let mut d = Deck::blank();
         d.add(0, Content::Latex("A".into()), Placement::default());
         d.set_note(0, "private".into());
+        d.set_background(0, [7, 21, 38]);
         crate::text::Template::Blank.insert(&mut d, 1);
         d.add(1, Content::Latex("B".into()), Placement::default());
         d.set_note(1, "second".into());
@@ -896,6 +916,7 @@ mod tests {
             &d,
         )?;
         assert_eq!(next.notes, ["", "private", "second"]);
+        assert_eq!(next.backgrounds, [[255; 3], [7, 21, 38], [255; 3]]);
         let tmp = tempfile::tempdir()?;
         next.save(tmp.path(), None)?;
         assert_eq!(Deck::load(tmp.path())?, next);

@@ -106,6 +106,8 @@ struct Deck {
     slides: Vec<Vec<Item>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    backgrounds: Vec<[u8; 3]>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 struct Item {
@@ -146,11 +148,26 @@ impl Deck {
             next_id: 1,
             slides: vec![vec![]],
             notes: vec![],
+            backgrounds: vec![],
+        }
+    }
+    fn background(&self, n: usize) -> [u8; 3] {
+        self.backgrounds.get(n).copied().unwrap_or([255; 3])
+    }
+    fn set_background(&mut self, n: usize, color: [u8; 3]) {
+        self.backgrounds.resize(self.slides.len(), [255; 3]);
+        self.backgrounds[n] = color;
+        if self.backgrounds.iter().all(|c| *c == [255; 3]) {
+            self.backgrounds.clear();
         }
     }
     fn move_slide(&mut self, from: usize, to: usize) {
         let slide = self.slides.remove(from);
         self.slides.insert(to, slide);
+        if !self.backgrounds.is_empty() {
+            let bg = self.backgrounds.remove(from);
+            self.backgrounds.insert(to, bg);
+        }
         if !self.notes.is_empty() {
             let note = self.notes.remove(from);
             self.notes.insert(to, note);
@@ -204,6 +221,10 @@ impl Deck {
         ensure!(
             self.notes.is_empty() || self.notes.len() == self.slides.len(),
             "Slide notes are out of sync"
+        );
+        ensure!(
+            self.backgrounds.is_empty() || self.backgrounds.len() == self.slides.len(),
+            "Slide backgrounds are out of sync"
         );
         let mut ids = std::collections::HashSet::new();
         for i in self.slides.iter().flatten() {
@@ -439,8 +460,8 @@ fn raster(dir: &Path, c: &Content) -> Result<RgbaImage> {
         }
     }
 }
-fn render(dir: &Path, items: &[Item], out: &Path) -> Result<()> {
-    let mut frame = RgbaImage::from_pixel(1920, 1080, image::Rgba([255; 4]));
+fn render(dir: &Path, items: &[Item], [r, g, b]: [u8; 3], out: &Path) -> Result<()> {
+    let mut frame = RgbaImage::from_pixel(1920, 1080, image::Rgba([r, g, b, 255]));
     for item in items {
         if item.empty_text() {
             continue;
@@ -512,7 +533,9 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&d)?);
             return Ok(());
         }
-        Some(Action::Render { output }) => return render(&dir, &d.slides[n], &output),
+        Some(Action::Render { output }) => {
+            return render(&dir, &d.slides[n], d.background(n), &output);
+        }
         Some(Action::AddSlide { layout }) => {
             let idx = d.slides.len();
             layout.insert(&mut d, idx);

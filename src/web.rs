@@ -70,8 +70,16 @@ pub fn export(dir: &Path, d: &Deck, out: &Path, separate: bool) -> Result<()> {
         .split_once("<!--slides-->")
         .unwrap();
     html.write_all(before.as_bytes())?;
-    for slide in &d.slides {
-        writeln!(html, "<section hidden>")?;
+    for (n, slide) in d.slides.iter().enumerate() {
+        let [r, g, b] = d.background(n);
+        if [r, g, b] == [255; 3] {
+            writeln!(html, "<section hidden>")?;
+        } else {
+            writeln!(
+                html,
+                r#"<section hidden style="background:#{r:02x}{g:02x}{b:02x}">"#
+            )?;
+        }
         for i in slide {
             if i.empty_text() {
                 continue;
@@ -143,5 +151,36 @@ fn offline_export_embeds_wasm_and_poster() -> Result<()> {
     assert!(text.contains("data-module=\"AGFzb"));
     assert!(!text.contains("assets/"));
     assert!(!text.contains("fetch("));
+    Ok(())
+}
+
+#[test]
+fn background_survives_export_and_reset() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let mut deck = Deck::blank();
+    assert_eq!(deck.background(0), [255; 3]);
+    deck.set_background(0, [7, 21, 38]);
+    crate::text::Template::Blank.insert(&mut deck, 1);
+    deck.move_slide(0, 1);
+    deck.save(dir, None)?;
+    let mut deck = Deck::load(dir)?;
+    assert_eq!(deck.background(0), [255; 3]);
+    let png = dir.join("background.png");
+    render(dir, &deck.slides[1], deck.background(1), &png)?;
+    assert_eq!(
+        image::open(png)?.into_rgba8().get_pixel(960, 540).0,
+        [7, 21, 38, 255]
+    );
+    let html = dir.join("background.html");
+    export(dir, &deck, &html, true)?;
+    assert_eq!(
+        fs::read_to_string(html)?
+            .matches("background:#071526")
+            .count(),
+        1
+    );
+    deck.set_background(1, [255; 3]);
+    assert!(!serde_json::to_string(&deck)?.contains("backgrounds"));
     Ok(())
 }
