@@ -165,6 +165,9 @@ impl Template {
     pub fn insert(self, deck: &mut Deck, n: usize) {
         use Style::*;
         deck.slides.insert(n, vec![]);
+        if !deck.notes.is_empty() {
+            deck.notes.insert(n, String::new());
+        }
         let mut field = |style, x, y, width, size, heading: &str| {
             let mut t = TextBox::new(style, String::new());
             t.size = size;

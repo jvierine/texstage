@@ -109,6 +109,26 @@ fn merge(req: &Request, proposal: &Proposal, deck: &Deck) -> Result<Deck> {
             .or_else(|| replay(&req.slides, &deck.slides, &slides))
             .context("Deck changed. Cannot safely combine these edits. Your version was kept.")?
     };
+    // Speaker notes stay local. Follow stable item IDs through slide moves.
+    if !deck.notes.is_empty() {
+        draft.notes = vec![String::new(); draft.slides.len()];
+        for (n, note) in deck.notes.iter().enumerate().filter(|(_, s)| !s.is_empty()) {
+            let original = &deck.slides[n];
+            let mut targets = draft.slides.iter().enumerate().filter(|(_, slide)| {
+                slide
+                    .iter()
+                    .any(|i| original.iter().any(|old| old.id == i.id))
+            });
+            let target=targets.next().map(|(j,_)|j).or_else(||{
+                (original.is_empty() && draft.slides.len()==deck.slides.len() && draft.slides[n].is_empty()).then_some(n)
+            }).context("Cannot locate a slide with speaker notes. Preserve an original item on that slide.")?;
+            ensure!(
+                targets.next().is_none() && draft.notes[target].is_empty(),
+                "Cannot safely assign speaker notes after splitting or merging slides"
+            );
+            draft.notes[target] = note.clone();
+        }
+    }
     draft.validate()?;
     Ok(draft)
 }
@@ -181,6 +201,7 @@ fn call(root: &Path, method: &str, args: &Value) -> Result<String> {
             let snapshot = Deck {
                 next_id: req.slides.iter().flatten().map(|i| i.id).max().unwrap_or(0) + 1,
                 slides: req.slides.clone(),
+                notes: vec![],
             };
             if p.slides.as_ref().is_some_and(Vec::is_empty) {
                 p.slides = None
@@ -306,6 +327,7 @@ impl Pending {
 pub struct Panel {
     pub open: bool,
     root: tempfile::TempDir,
+    resumed: Option<PathBuf>,
     deck_dir: PathBuf,
     prompt: String,
     backlog: std::collections::VecDeque<Pending>,
@@ -337,6 +359,7 @@ impl Panel {
         Ok(Self {
             open: std::env::var_os("TEXSTAGE_SHOW_AGENT").is_some(),
             root,
+            resumed: None,
             deck_dir: PathBuf::new(),
             prompt: String::new(),
             backlog: Default::default(),
@@ -366,32 +389,39 @@ impl Panel {
             let root = PathBuf::from(root);
             let req: Request = serde_json::from_slice(&fs::read(root.join("request"))?)?;
             ensure!(
-                req.slides == deck.slides,
-                "Cannot resume a request for a different deck revision"
+                req.slides.len() == deck.slides.len()
+                    && req
+                        .slides
+                        .iter()
+                        .zip(&deck.slides)
+                        .all(|(a, b)| a.iter().map(|i| i.id).eq(b.iter().map(|i| i.id))),
+                "Cannot resume a request for a different deck"
             );
-            let reply: Proposal =
-                serde_json::from_slice(&fs::read(root.join(format!("reply-{}", req.id)))?)?;
-            ensure!(req.id == reply.id, "Stale reply");
             panel.serial = req.id;
             panel.task = Some(req);
-            panel.reply = Some(reply);
+            panel.status = "Queued".into();
+            panel.resumed = Some(root);
             panel.open = true;
         }
         Ok(panel)
     }
+    fn mailbox(&self) -> &Path {
+        self.resumed.as_deref().unwrap_or_else(|| self.root.path())
+    }
     fn attached(&self) -> bool {
-        fs::File::open(self.root.path().join("session")).is_ok_and(|f| f.try_lock().is_err())
+        fs::File::open(self.mailbox().join("session")).is_ok_and(|f| f.try_lock().is_err())
     }
     fn reset(&mut self) {
-        let _ = fs::remove_file(self.root.path().join("request"));
+        let _ = fs::remove_file(self.mailbox().join("request"));
         if let Some(req) = &self.task {
-            let _ = fs::remove_file(self.root.path().join(format!("read-{}", req.id)));
-            let _ = fs::remove_file(self.root.path().join(format!("reply-{}", req.id)));
+            let _ = fs::remove_file(self.mailbox().join(format!("read-{}", req.id)));
+            let _ = fs::remove_file(self.mailbox().join(format!("reply-{}", req.id)));
         }
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
         }
+        self.resumed = None;
         self.active = None;
         self.task = None;
         self.reply = None;
@@ -535,7 +565,7 @@ impl Panel {
         if self.reply.is_some() {
             return;
         }
-        let dir = self.root.path();
+        let dir = self.mailbox();
         if let Ok(data) = fs::read(dir.join(format!("reply-{}", req.id)))
             && let Ok(reply) = serde_json::from_slice(&data)
         {
@@ -696,7 +726,7 @@ impl Panel {
                     }
                     ui.checkbox(&mut self.review, "Review first");
                     if ui.button("Copy MCP command").clicked() {
-                        ctx.copy_text(format!("texstage {} mcp", self.root.path().display()));
+                        ctx.copy_text(format!("texstage {} mcp", self.mailbox().display()));
                         self.notice =
                             "Copied. Connect as a stdio server and call get_request.".into();
                     }
@@ -706,7 +736,7 @@ impl Panel {
                 });
                 self.composer(ui, d, n, sel);
                 if let Some(task) = &self.task {
-                    let read = self.root.path().join(format!("read-{}", task.id)).exists();
+                    let read = self.mailbox().join(format!("read-{}", task.id)).exists();
                     let state = if self.reply.is_some() {
                         "Received"
                     } else if read {
@@ -723,7 +753,7 @@ impl Panel {
                         )
                         .on_hover_text(&task.prompt);
                         if self.reply.is_none() && ui.button("Copy request").clicked() {
-                            ctx.copy_text(message(self.root.path(), task.id));
+                            ctx.copy_text(message(self.mailbox(), task.id));
                         }
                         cancel = ui
                             .button(if self.reply.is_some() {
@@ -834,6 +864,43 @@ impl Drop for Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notes_follow_reorders_without_entering_agent_payload() -> Result<()> {
+        let mut d = Deck::blank();
+        d.add(0, Content::Latex("A".into()), Placement::default());
+        d.set_note(0, "private".into());
+        crate::text::Template::Blank.insert(&mut d, 1);
+        d.add(1, Content::Latex("B".into()), Placement::default());
+        d.set_note(1, "second".into());
+        d.move_slide(0, 1);
+        assert_eq!(d.notes, ["second", "private"]);
+        let req = Request {
+            id: 1,
+            prompt: String::new(),
+            whole_deck: true,
+            slide: 1,
+            selection: None,
+            slides: d.slides.clone(),
+        };
+        assert!(!serde_json::to_string(&req)?.contains("private"));
+        let mut reordered = d.slides.clone();
+        reordered.reverse();
+        reordered.insert(0, vec![]);
+        let next = merge(
+            &req,
+            &Proposal {
+                id: 1,
+                summary: String::new(),
+                slides: Some(reordered),
+            },
+            &d,
+        )?;
+        assert_eq!(next.notes, ["", "private", "second"]);
+        let tmp = tempfile::tempdir()?;
+        next.save(tmp.path(), None)?;
+        assert_eq!(Deck::load(tmp.path())?, next);
+        Ok(())
+    }
     #[test]
     fn ctrl_enter_enqueues_then_runs_on_latest_deck() -> Result<()> {
         let mut panel = Panel::new()?;

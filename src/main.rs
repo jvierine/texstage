@@ -104,6 +104,8 @@ struct Placement {
 struct Deck {
     next_id: u64,
     slides: Vec<Vec<Item>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 struct Item {
@@ -143,6 +145,22 @@ impl Deck {
         Self {
             next_id: 1,
             slides: vec![vec![]],
+            notes: vec![],
+        }
+    }
+    fn move_slide(&mut self, from: usize, to: usize) {
+        let slide = self.slides.remove(from);
+        self.slides.insert(to, slide);
+        if !self.notes.is_empty() {
+            let note = self.notes.remove(from);
+            self.notes.insert(to, note);
+        }
+    }
+    fn set_note(&mut self, n: usize, note: String) {
+        self.notes.resize(self.slides.len(), String::new());
+        self.notes[n] = note;
+        if self.notes.iter().all(String::is_empty) {
+            self.notes.clear();
         }
     }
     fn add(&mut self, n: usize, content: Content, p: Placement) -> u64 {
@@ -183,6 +201,10 @@ impl Deck {
     }
     fn validate(&self) -> Result<()> {
         ensure!(!self.slides.is_empty(), "No slides");
+        ensure!(
+            self.notes.is_empty() || self.notes.len() == self.slides.len(),
+            "Slide notes are out of sync"
+        );
         let mut ids = std::collections::HashSet::new();
         for i in self.slides.iter().flatten() {
             ensure!(

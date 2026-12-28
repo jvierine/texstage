@@ -164,37 +164,7 @@ pub fn open(dir: PathBuf, deck: Deck, n: usize, present: bool) -> Result<()> {
                     }
                 });
             }
-            Ok(Box::new(Editor {
-                agent: agent::Panel::for_deck(&dir, &deck)?,
-                dir,
-                saved: deck.clone(),
-                deck,
-                n,
-                present,
-                sel: None,
-                drag: None,
-                snap: true,
-                cache: HashMap::new(),
-                last_good: HashMap::new(),
-                conflict: false,
-                jobs,
-                results,
-                slots: vec![],
-                timelines: HashMap::new(),
-                strip: None,
-                plots: HashMap::new(),
-                undo: vec![],
-                redo: vec![],
-                message: String::new(),
-                file_job: None,
-                files: Default::default(),
-                exported: false,
-                last_poll: Instant::now(),
-                typing: None,
-                focus: false,
-                inline: None,
-                history: false,
-            }))
+            Ok(Box::new(Editor::new(dir, deck, n, present, jobs, results)?))
         }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -249,6 +219,9 @@ struct Editor {
     sel: Option<u64>,
     drag: Option<guides::Drag>,
     snap: bool,
+    show_notes: bool,
+    follow_slide: bool,
+    rail_focus: bool,
     last_good: HashMap<u64, PreviewImage>,
     conflict: bool,
     cache: HashMap<Content, Option<Preview>>,
@@ -281,6 +254,50 @@ fn paint(p: &Painter, r: Rect, t: TextureId) {
     p.image(t, r, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), PAPER);
 }
 impl Editor {
+    fn new(
+        dir: PathBuf,
+        deck: Deck,
+        n: usize,
+        present: bool,
+        jobs: mpsc::Sender<Content>,
+        results: mpsc::Receiver<(Content, Preview)>,
+    ) -> Result<Self> {
+        Ok(Self {
+            agent: agent::Panel::for_deck(&dir, &deck)?,
+            dir,
+            saved: deck.clone(),
+            deck,
+            n,
+            present,
+            sel: None,
+            drag: None,
+            snap: true,
+            show_notes: false,
+            follow_slide: true,
+            rail_focus: false,
+            cache: HashMap::new(),
+            last_good: HashMap::new(),
+            conflict: false,
+            jobs,
+            results,
+            slots: vec![],
+            timelines: HashMap::new(),
+            strip: None,
+            plots: HashMap::new(),
+            undo: vec![],
+            redo: vec![],
+            message: String::new(),
+            file_job: None,
+            files: Default::default(),
+            exported: false,
+            last_poll: Instant::now(),
+            typing: None,
+            focus: false,
+            inline: None,
+            history: false,
+        })
+    }
+
     fn tex(&self, c: &Content) -> Option<&PreviewImage> {
         self.cache.get(c)?.as_ref()?.as_ref().ok()
     }
@@ -293,6 +310,7 @@ impl Editor {
     fn go(&mut self, n: usize) {
         self.stop();
         self.n = n.min(self.deck.slides.len() - 1);
+        self.follow_slide = true;
         self.sel = None;
         self.inline = None;
         self.focus = false;
@@ -612,35 +630,51 @@ impl Editor {
                         if button(ui, "Agent", false) {
                             self.agent.open = !self.agent.open;
                         }
-                        if ui
-                            .add_enabled_ui(!self.busy(), |ui| button(ui, "Place…", false))
-                            .inner
-                        {
-                            self.media(None, Placement::default())
+                        if button(ui, "Notes", self.show_notes) {
+                            self.show_notes = !self.show_notes;
                         }
-                        for (name, style) in
-                            [("Bullets", BoxStyle::Bullets), ("Text", BoxStyle::Body)]
-                        {
-                            if button(ui, name, false) {
+                        let element = Button::new(RichText::new("Add element   ▾").size(15.))
+                            .corner_radius(7)
+                            .fill(BG)
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(0., 34.));
+                        eg::containers::menu::MenuButton::from_button(element).ui(ui, |ui| {
+                            ui.set_min_width(166.);
+                            if ui.button("LaTeX").clicked() {
                                 self.add(
-                                    Content::Text(TextBox::new(style, String::new())),
+                                    Content::Latex(r"$\displaystyle E=mc^2$".into()),
                                     Placement {
-                                        x: Some(480.),
-                                        y: Some(454.),
-                                        width: Some(960.),
+                                        width: Some(450.),
+                                        ..Default::default()
                                     },
-                                )
+                                );
+                                ui.close();
                             }
-                        }
-                        if button(ui, "LaTeX", false) {
-                            self.add(
-                                Content::Latex(r"$\displaystyle E=mc^2$".into()),
-                                Placement {
-                                    width: Some(450.),
-                                    ..Default::default()
-                                },
-                            )
-                        }
+                            for (name, style) in
+                                [("Text", BoxStyle::Body), ("Bullets", BoxStyle::Bullets)]
+                            {
+                                if ui.button(name).clicked() {
+                                    self.add(
+                                        Content::Text(TextBox::new(style, String::new())),
+                                        Placement {
+                                            x: Some(480.),
+                                            y: Some(454.),
+                                            width: Some(960.),
+                                        },
+                                    );
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(!self.busy(), Button::new("Place…"))
+                                .on_hover_text("Image, video, PDF or plot")
+                                .clicked()
+                            {
+                                self.media(None, Placement::default());
+                                ui.close();
+                            }
+                        });
                         let add = Button::new(RichText::new("+ Slide      ").size(15.))
                             .corner_radius(7)
                             .fill(BG)
@@ -703,19 +737,90 @@ impl Editor {
             }
         }
     }
+    fn notes_panel(&mut self, ctx: &eg::Context) {
+        if !self.show_notes {
+            return;
+        }
+        TopBottomPanel::bottom("speaker-notes")
+            .resizable(true)
+            .default_height(135.)
+            .min_height(76.)
+            .max_height(ctx.available_rect().height().max(180.) * 0.45)
+            .frame(Frame::new().fill(PAPER).inner_margin(10))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(format!("Speaker notes   ·   Slide {}", self.n + 1));
+                    ui.label(label("Hidden in presentation and HTML export"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            self.show_notes = false;
+                        }
+                    });
+                });
+                let mut note = self.deck.notes.get(self.n).cloned().unwrap_or_default();
+                ScrollArea::vertical()
+                    .id_salt(("notes-scroll", self.n))
+                    .show(ui, |ui| {
+                        let response = ui.add(
+                            TextEdit::multiline(&mut note)
+                                .id_salt(("speaker-notes", self.n))
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(4)
+                                .hint_text("Add speaker notes…"),
+                        );
+                        if response.changed() {
+                            self.deck.set_note(self.n, note);
+                            self.typing = Some(Instant::now());
+                        }
+                    });
+            });
+    }
     fn rail(&mut self, ctx: &eg::Context) {
         SidePanel::left("slides")
             .resizable(false)
             .exact_width(188.)
             .frame(Frame::new().fill(PAPER).inner_margin(18))
             .show(ctx, |ui| {
+                if let Some(pos) = ctx.input(|i| {
+                    i.pointer
+                        .any_pressed()
+                        .then(|| i.pointer.interact_pos())
+                        .flatten()
+                }) {
+                    self.rail_focus = ui.max_rect().contains(pos);
+                }
+                if self.rail_focus && self.sel.is_none() && !ctx.wants_keyboard_input() {
+                    let delta = ctx.input(|i| {
+                        i.key_pressed(Key::ArrowDown) as isize
+                            - i.key_pressed(Key::ArrowUp) as isize
+                    });
+                    let next = self
+                        .n
+                        .saturating_add_signed(delta)
+                        .min(self.deck.slides.len() - 1);
+                    if next != self.n {
+                        self.go(next);
+                    }
+                }
                 ui.label(label(&format!("SLIDES     {}", self.deck.slides.len())));
                 ui.add_space(7.);
                 ScrollArea::vertical().show(ui, |ui| {
+                    let mut boxes = vec![];
                     for n in 0..self.deck.slides.len() {
-                        let (r, response) =
-                            ui.allocate_exact_size(vec2(150., 84.375), Sense::click());
+                        let (r, _) = ui.allocate_exact_size(vec2(150., 84.375), Sense::hover());
+                        let response = ui
+                            .interact(r, Id::new(("slide-thumb", n)), Sense::click_and_drag())
+                            .on_hover_cursor(CursorIcon::Grab);
+                        if self.follow_slide && n == self.n {
+                            ui.scroll_to_rect(r.expand(4.), None);
+                            self.follow_slide = false;
+                        }
+                        if response.dragged() {
+                            ctx.set_cursor_icon(CursorIcon::Grabbing);
+                        }
+                        boxes.push(r);
                         if response.clicked() {
+                            ctx.memory_mut(|m| m.stop_text_input());
                             self.go(n)
                         }
                         let mut removed = false;
@@ -727,11 +832,14 @@ impl Editor {
                                     self.deck.next_id += 1;
                                 }
                                 self.deck.slides.insert(n + 1, copy);
+                                if !self.deck.notes.is_empty() {
+                                    self.deck.notes.insert(n + 1, self.deck.notes[n].clone());
+                                }
                                 self.go(n + 1);
                                 ui.close();
                             }
                             if ui.add_enabled(n > 0, Button::new("Move up")).clicked() {
-                                self.deck.slides.swap(n, n - 1);
+                                self.deck.move_slide(n, n - 1);
                                 self.go(n - 1);
                                 ui.close();
                             }
@@ -742,7 +850,7 @@ impl Editor {
                                 )
                                 .clicked()
                             {
-                                self.deck.slides.swap(n, n + 1);
+                                self.deck.move_slide(n, n + 1);
                                 self.go(n + 1);
                                 ui.close();
                             }
@@ -754,6 +862,9 @@ impl Editor {
                                 .clicked()
                             {
                                 self.deck.slides.remove(n);
+                                if !self.deck.notes.is_empty() {
+                                    self.deck.notes.remove(n);
+                                }
                                 self.go(n);
                                 removed = true;
                                 ui.close();
@@ -799,6 +910,41 @@ impl Editor {
                                 .color(if active { TEAL } else { MUTED }),
                         );
                         ui.add_space(6.);
+                    }
+                    let active = ctx.dragged_id().or_else(|| ctx.drag_stopped_id());
+                    if let Some(from) =
+                        (0..boxes.len()).find(|&n| active == Some(Id::new(("slide-thumb", n))))
+                        && let Some(pos) =
+                            ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()))
+                        && ui.clip_rect().expand(6.).contains(pos)
+                    {
+                        let clip = ui.clip_rect();
+                        let slot = boxes.partition_point(|r| r.center().y < pos.y);
+                        let y = boxes
+                            .get(slot)
+                            .map_or_else(|| boxes.last().unwrap().bottom() + 4., |r| r.top() - 4.)
+                            .clamp(clip.top() + 2., clip.bottom() - 2.);
+                        let x = boxes[0].left();
+                        ui.painter().line_segment(
+                            [pos2(x, y), pos2(x + 150., y)],
+                            Stroke::new(3.0_f32, TEAL),
+                        );
+                        ui.painter()
+                            .rect_filled(boxes[from], 4, Color32::from_black_alpha(55));
+                        if ctx.drag_stopped_id() == active {
+                            let to = slot - usize::from(slot > from);
+                            if from != to {
+                                self.deck.move_slide(from, to);
+                            }
+                            self.go(to);
+                        } else {
+                            let speed = (clip.top() + 30. - pos.y).max(0.)
+                                - (pos.y - clip.bottom() + 30.).max(0.);
+                            if speed != 0. {
+                                ui.scroll_with_delta(vec2(0., speed * 0.5));
+                                ctx.request_repaint();
+                            }
+                        }
                     }
                 });
             });
@@ -1587,6 +1733,7 @@ impl eframe::App for Editor {
             }
             self.rail(ctx);
             self.panel(ctx, frame);
+            self.notes_panel(ctx);
         }
         CentralPanel::default()
             .frame(Frame::new().fill(if self.present { Color32::BLACK } else { BG }))
@@ -1622,5 +1769,93 @@ fn title_overlay_leaves_video_selectable() -> Result<()> {
     assert!(!overlay.contains(pos2(540., 540.)));
     assert!(overlay.contains(pos2(1550., 540.)));
     assert!((overlay.left() - 1080.).abs() < 4.);
+    Ok(())
+}
+
+#[test]
+fn drag_thumbnail_and_follow_selection() -> Result<()> {
+    let mut deck = Deck::blank();
+    for n in 0..10 {
+        if n > 0 {
+            deck.slides.push(vec![])
+        }
+        deck.add(n, Content::Latex(format!("{n}")), Placement::default());
+    }
+    deck.set_note(0, "first".into());
+    let mut editor = Editor::new(
+        PathBuf::new(),
+        deck,
+        0,
+        false,
+        mpsc::channel().0,
+        mpsc::channel().1,
+    )?;
+    let ctx = eg::Context::default();
+    let tick = |ed: &mut Editor, events| {
+        let input = eg::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            ed.rail(ctx);
+        });
+    };
+    let mouse = |pos, pressed| eg::Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    let top = pos2(65., 80.);
+    let third = pos2(65., 370.);
+    tick(&mut editor, vec![]);
+    tick(
+        &mut editor,
+        vec![eg::Event::PointerMoved(top), mouse(top, true)],
+    );
+    tick(&mut editor, vec![eg::Event::PointerMoved(third)]);
+    tick(&mut editor, vec![mouse(third, false)]);
+    assert!(editor.rail_focus);
+    assert_eq!(editor.n, 2);
+    assert_eq!(editor.deck.notes[2], "first");
+    assert_eq!(editor.deck.slides[2][0].id, 1);
+    tick(
+        &mut editor,
+        vec![eg::Event::PointerMoved(top), mouse(top, true)],
+    );
+    tick(&mut editor, vec![mouse(top, false)]);
+    assert_eq!(editor.n, 0);
+    let key = |key, pressed| eg::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    for _ in 0..9 {
+        tick(
+            &mut editor,
+            vec![key(Key::ArrowDown, true), key(Key::ArrowDown, false)],
+        );
+    }
+    assert_eq!(editor.n, 9);
+    for _ in 0..40 {
+        tick(&mut editor, vec![]);
+    }
+    assert!(
+        ctx.read_response(Id::new(("slide-thumb", 9usize)))
+            .unwrap()
+            .rect
+            .bottom()
+            <= 800.
+    );
+    tick(
+        &mut editor,
+        vec![key(Key::ArrowUp, true), key(Key::ArrowUp, false)],
+    );
+    assert_eq!(editor.n, 8);
+
     Ok(())
 }
